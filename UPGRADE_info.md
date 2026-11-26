@@ -81,8 +81,6 @@ ls /opt/homebrew/Cellar/omlx/
 
 Once the new version is verified: `brew cleanup omlx`.
 
-Backup of the hand-patched 0.8.0 install (before the move to 0.8.2): `_backup_/brew-0.8.0-patched/` (`omlx/` package and the old Ripple variant `mlx_lm/models/ricursive.py`).
-
 ## Checks after patching
 
 1. **Ripple + DFlash2.** Load `ricursiveAI_Ripple-65B-Preview-oQ8e`, generate a short completion. Enable DFlash, select `ricursiveAI_Ripple-65B-Preview-DFlash2`, send one request. Expect `DFlash drafter attached to engine` at load and an `accept=…` count after generation (`~/.omlx/logs/server.log`).
