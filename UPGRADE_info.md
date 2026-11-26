@@ -1,6 +1,6 @@
 # Homebrew oMLX with this fork's pull requests
 
-Updated 21 November 2026. Machine: M5 Max, 128 GB unified memory.
+Updated 26 November 2026 (oMLX 0.8.4). Machine: M5 Max, 128 GB unified memory.
 
 ## Setup
 
@@ -14,11 +14,11 @@ Updated 21 November 2026. Machine: M5 Max, 128 GB unified memory.
 
 Open pull requests applied to the runtime:
 
-| PR | Patch | Branch | State (21 Nov 2026) |
+| PR | Patch | Branch | State (26 Nov 2026) |
 |---|---|---|---|
 | [#5436](https://github.com/jundot/omlx/pull/5436) | Ripple-65B Preview serving + oQ calibration | `feat/ripple-65b` | open |
 | [#5437](https://github.com/jundot/omlx/pull/5437) | Ripple single-request DFlash2 (stacked on #5436) | `feat/ripple-dflash2` | draft |
-| [#5455](https://github.com/jundot/omlx/pull/5455) | MiMo V2 SSD expert offload + Flash Lightning MTP | `feat/mimo-expert-offload` | open |
+| [#5455](https://github.com/jundot/omlx/pull/5455) | MiMo V2 SSD expert offload + Flash Lightning MTP | `feat/mimo-expert-offload` | open (rebased onto v0.8.4) |
 
 #5437 contains #5436's commit, so the script applies only #5437 for both.
 
@@ -43,6 +43,8 @@ What it does:
 It needs only Homebrew oMLX, git, curl and macOS's stock bash; it uses Homebrew oMLX's own Python for JSON. Anyone with Homebrew oMLX can run it with their own PR numbers, or with `--repo` for another fork.
 
 Verified on 21 Nov 2026 against v0.8.2: applying the GitHub diffs of #5437 and #5455 to stock v0.8.2 gives a tree byte-identical to `v0.8.2` + the 4 cherry-picked commits, on which the Ripple, DFlash, MoE offload, DeepSeek V4.1 offload, Inkling and Hy4 tests passed (262 passed, 9 skipped, 1 failed). The failure, `test_hy_v4.py::test_nax_paths_match_their_references`, fails the same on stock v0.8.2: it needs the optional custom Metal kernels, which the Homebrew build does not include. Hy4's indexer then uses the plain MLX path (slower, not broken).
+
+Verified on 26 Nov 2026 against v0.8.4: #5436/#5437 applied unchanged. #5455 conflicted, because 0.8.4 added Ling (#5634) and Inkling 2 (#5657) to the same expert-offload model-type lists; the branch was rebased onto v0.8.4 keeping both sides' entries, and force-pushed. The GitHub diffs of #5437 and the rebased #5455 touch no common files, and applied to stock v0.8.4 they give `omlx/*` files byte-identical to the tested tree. Offload, MiMo, Ripple, DFlash and Inkling tests: 353 passed, 16 skipped, 0 failed. In the full suite (stopped at 45%), only `test_glm5_next_mtp.py::test_split_k_batched_decode_matches_rows_alone` (2 cases) failed, and it fails the same on stock v0.8.4.
 
 ## Upgrading oMLX
 
@@ -85,13 +87,62 @@ Once the new version is verified: `brew cleanup omlx`.
 
 1. **Ripple + DFlash2.** Load `ricursiveAI_Ripple-65B-Preview-oQ8e`, generate a short completion. Enable DFlash, select `ricursiveAI_Ripple-65B-Preview-DFlash2`, send one request. Expect `DFlash drafter attached to engine` at load and an `accept=…` count after generation (`~/.omlx/logs/server.log`).
 2. **MiMo offload + MTP.** Load `TensorFold_MiMo-V2.6-Flash-RL-MLX-4bit-MTP` with SSD expert offload and Lightning MTP on; generate a short completion.
-3. **Inkling-2-Mini** (needs oMLX >= 0.8.1). Load `mlx-community_Inkling-2-Mini-oQ4e-mtp`: a text prompt, an image prompt, then with MTP on.
+3. **Inkling-2-Mini** (needs oMLX >= 0.8.1). Load `mlx-community_Inkling-2-Mini-oQ4e-mtp`: a text prompt, an image prompt, then with MTP on. On 0.8.4 also `orcarouter_Inkling-2-Mini-abliterated-MLX-…-16GB` with MTP on: expect `Inkling 2 DSpark drafter loaded` for it (see the borrowed draft head below).
 4. **Splash.** Load `orcarouter_Flint-abliterated-GGUF` and generate.
 5. **Clients.** mycli against `http://127.0.0.1:8000/v1`; the admin dashboard opens.
 
 If a model failed to load before a fix, click **Reload models** or restart oMLX (it caches load failures).
 
 ## Benchmarks
+
+### oMLX 0.8.4 (26 Nov 2026)
+
+Same machine and benchmark settings as the 21 Nov runs below (oMLX admin benchmark, engine Auto, context "Code (Python)", M5 Max 128 GB).
+
+**Inkling-2-Mini official release** (`thinkingmachines/Inkling-2-Mini`, DSpark draft on), single request:
+
+| Test | 0.8.2 + PRs PP / TG TPS | 0.8.4 stock PP / TG TPS | 0.8.4 + PRs PP / TG TPS |
+|---|---:|---:|---:|
+| PP1024/TG128 | 1559.9 / 52.1 | 2518.2 / 83.5 | 2569.8 / 74.8 |
+| PP4096/TG128 | 1808.0 / 67.6 | 3201.1 / 84.7 | 3185.9 / 83.1 |
+| PP8192/TG128 | 1781.0 / 53.2 | 3287.2 / 76.5 | 3212.6 / 72.1 |
+| PP16384/TG128 | 1745.8 / 53.5 | 3121.7 / 103.8 | 3123.9 / 83.8 |
+| PP32768/TG128 | 1627.0 / 69.8 | 2911.4 / 99.4 | 2937.2 / 88.5 |
+| TTFT at 32K | 20.1 s | 11.3 s | 11.2 s |
+| Peak MLX at 32K | 29.66 GB | 23.63 GB | 23.63 GB |
+
+Continuous batching, PP1024/TG128, TG TPS for 1x / 2x / 4x: 0.8.2 52.1 / 61.1 / 93.7; 0.8.4 stock 83.5 / 87.5 / 120.8; 0.8.4 + PRs 74.8 / 94.2 / 116.1.
+
+From 0.8.2 to 0.8.4, prefill is 61–85% faster (largest at 8K: 1781 → 3287 tok/s), decode at 16K is about 2x (53.5 → 103.8 tok/s), and peak memory at 32K is 6 GB lower. The lower TG of the patched 0.8.4 run is run-to-run noise, not the patches: every change in #5437 and #5455 is gated on `ricursive` (Ripple) or MiMo model types, and PP and TTFT match within 2%. TG over 128 tokens with MTP varies a lot; the stock run alone ranges 76.5–103.8 tok/s.
+
+**Ripple-65B Preview oQ8e with DFlash2** (0.8.4 + PRs), single request PP / TG TPS: PP1024 406.2 / 14.1, PP4096 353.3 / 15.6, PP8192 346.9 / 11.8; peak 72.6–74.6 GB. Batch 1x / 2x / 4x TG: 14.1 / 14.9 / 27.1.
+
+**MiMo-V2.6-Flash-RL 4-bit MTP** (`TensorFold_MiMo-V2.6-Flash-RL-MLX-4bit-MTP`, 160.7 GB, SSD expert offload + Lightning MTP, 0.8.4 + PRs), single request PP / TG TPS: PP1024 86.6 / 8.0, PP4096 288.2 / 7.5; peak 80.4–81.3 GB. Batch 1x / 2x TG: 8.0 / 12.1.
+
+### Inkling-2-Mini abliterated (orcarouter) on 0.8.4, with a borrowed draft head (26 Nov 2026)
+
+`orcarouter/Inkling-2-Mini-abliterated-MLX` (16 GB folder, mlx-vlm tensor layout). It did not load in 0.8.2/0.8.3 ("1849 parameters not in model"); 0.8.4 loads mlx-lm/mlx-vlm conversions (#5648, #5605), and it now runs on oMLX's own MLX engine, not through Splash.
+
+The repo ships no `mtp.safetensors`, but its `config.json` declares the same `mtp_config` as the official release (`target_layer_ids [5, 23, 41, 48]`). oMLX attaches the bundled DSpark draft only when MTP is on and that file exists, so the official release's draft head is borrowed with a symlink:
+
+```sh
+cd ~/AI/models/llms/orcarouter_Inkling-2-Mini-abliterated-MLX-Inkling-2-Mini-abliterated-MLX-16GB
+ln -s ../thinkingmachines_Inkling-2-Mini/mtp.safetensors mtp.safetensors
+# then Model Settings -> Lightning MTP on, reload; log: "Inkling 2 DSpark drafter loaded"
+```
+
+The target verifies every drafted token, so output (and the abliteration) is unchanged; only acceptance could drop. First test: 74.9% of drafted tokens accepted, 2.67 tokens per step. Undo: `rm` the link and turn MTP off.
+
+| Test | No draft: PP / TG TPS | Borrowed draft: PP / TG TPS |
+|---|---:|---:|
+| PP1024/TG128 | 2478.7 / 83.4 | 2574.6 / 107.3 |
+| PP4096/TG128 | 3307.0 / 82.0 | 3155.8 / 112.2 |
+| PP8192/TG128 | 3301.3 / 79.6 | 3191.7 / 89.5 |
+| PP16384/TG128 | 3208.1 / 74.8 | 3083.8 / 92.9 |
+| PP32768/TG128 | 2962.5 / 68.5 | 2873.1 / 115.0 |
+| Peak MLX at 32K | 19.61 GB | 20.16 GB |
+
+Continuous batching, PP1024/TG128, TG TPS for 1x / 2x / 4x: no draft 83.4 / 103.6 / 156.2; borrowed draft 107.3 / 99.0 / 126.8. Drafting helps single requests (+24–68% TG) but costs total throughput with several requests at once; for 4+ parallel requests MTP off is faster.
 
 ### Inkling-2-Mini oQ4e MTP (21 Nov 2026)
 
@@ -148,7 +199,7 @@ Comparison with oQ4e (16.8 GB):
 
 Prompt processing is the same; generation is about 3% slower (within run-to-run MTP variation: the official release is faster at 16K); memory is a constant ~3.2 GB higher. For about that cost the official release keeps every weight as published, so it is the default here. Both use the same chat template.
 
-`netprojects/Inkling-2-Mini-MLX-4-8bit` (a lossless repack in mlx-vlm's tensor layout) does not load in oMLX 0.8.2: the Inkling 2 loader rejects 1269 of its 1271 tensors ("parameters not in model"). It accepts the raw release and oMLX's oQ layout only.
+`netprojects/Inkling-2-Mini-MLX-4-8bit` (a lossless repack in mlx-vlm's tensor layout) does not load in oMLX 0.8.2: the Inkling 2 loader rejects 1269 of its 1271 tensors ("parameters not in model"). It accepts the raw release and oMLX's oQ layout only. 0.8.4 loads mlx-vlm-layout checkpoints (verified with orcarouter's, above); this repack was not retested.
 
 ## Development
 
@@ -156,8 +207,8 @@ Work on the PR branches in `~/opt/omlx` as before. Run tests against a release w
 
 ```sh
 git fetch upstream --tags
-git worktree add --detach ../omlx-test v0.8.2
-cd ../omlx-test && git cherry-pick d0121686 7c25ed2d 87442073 aa4ec6d4
+git worktree add --detach ../omlx-test v0.8.4
+cd ../omlx-test && git cherry-pick d0121686 7c25ed2d 64b82ef0 d68029c4
 PYTHONPATH=$PWD ~/opt/omlx/.venv/bin/python3 -m pytest -q tests/test_ripple.py tests/test_moe_offload_compat.py
 cd ~/opt/omlx && git worktree remove ../omlx-test
 ```
