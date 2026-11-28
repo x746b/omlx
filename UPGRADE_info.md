@@ -18,15 +18,17 @@ Open pull requests applied to the runtime:
 |---|---|---|---|
 | [#5436](https://github.com/jundot/omlx/pull/5436) | Ripple-65B Preview serving + oQ calibration | `feat/ripple-65b` | open |
 | [#5437](https://github.com/jundot/omlx/pull/5437) | Ripple single-request DFlash2 (stacked on #5436) | `feat/ripple-dflash2` | draft |
-| [#5455](https://github.com/jundot/omlx/pull/5455) | MiMo V2 SSD expert offload + Flash Lightning MTP | `feat/mimo-expert-offload` | open (rebased onto v0.8.4) |
+| [#5455](https://github.com/jundot/omlx/pull/5455) | MiMo V2 SSD expert offload + Flash Lightning MTP | `feat/mimo-expert-offload` | open, **no longer applied** (dropped 28 Nov 2026) |
 
 #5437 contains #5436's commit, so the script applies only #5437 for both.
+
+Since 28 Nov 2026 only the Ripple PRs (#5436/#5437) are re-applied after upgrades. #5455 stays open upstream but is no longer needed locally (the resident MiMo REAP25 runs with MTP off and needs no SSD offload).
 
 ## The patch script
 
 ```sh
-scripts/brew-apply-prs.sh --check 5436 5437 5455   # test only, changes nothing
-scripts/brew-apply-prs.sh 5436 5437 5455           # apply (server stopped)
+scripts/brew-apply-prs.sh --check 5436 5437   # test only, changes nothing
+scripts/brew-apply-prs.sh 5436 5437           # apply (server stopped)
 scripts/brew-apply-prs.sh --status                 # what is applied; warns if an upgrade wiped it
 scripts/brew-apply-prs.sh --revert                 # restore Homebrew's original files
 ```
@@ -61,8 +63,8 @@ HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade omlx
 brew pin omlx
 
 # 3. Re-apply.
-scripts/brew-apply-prs.sh --check 5436 5437 5455
-scripts/brew-apply-prs.sh 5436 5437 5455
+scripts/brew-apply-prs.sh --check 5436 5437
+scripts/brew-apply-prs.sh 5436 5437
 scripts/brew-apply-prs.sh --status
 
 # 4. Start the server as usual and run the checks below.
