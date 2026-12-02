@@ -67,6 +67,19 @@ api() {
     curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/$1"
 }
 
+# The web .diff URL sometimes returns 5xx while the API still works (GitHub outage
+# 2026-12-02), so retry it and then fall back to the API's diff media type.
+fetch_diff() {
+    local pr="$1" auth=()
+    [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+    curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
+        "https://github.com/$REPO/pull/$pr.diff" -o "$TMP/$pr.diff" 2>/dev/null && return 0
+    echo "  (web diff for #$pr unavailable, using the API)" >&2
+    curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors ${auth[@]+"${auth[@]}"} \
+        -H "Accept: application/vnd.github.diff" \
+        "https://api.github.com/repos/$REPO/pulls/$pr" -o "$TMP/$pr.diff"
+}
+
 json() {  # json FILE EXPR — evaluate EXPR with `d` bound to the parsed file
     "$PY" -I -c 'import json, sys; d = json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$1" "$2"
 }
@@ -127,7 +140,7 @@ for pr in "${PRS[@]}"; do
     api "pulls/$pr" > "$TMP/$pr.json" || die "PR #$pr not found in $REPO"
     api "pulls/$pr/commits?per_page=100" > "$TMP/$pr.commits.json"
     json "$TMP/$pr.commits.json" '"\n".join(c["sha"] for c in d)' > "$TMP/$pr.shas"
-    curl -fsSL "https://github.com/$REPO/pull/$pr.diff" -o "$TMP/$pr.diff" || die "cannot download the diff of PR #$pr"
+    fetch_diff "$pr" || die "cannot download the diff of PR #$pr"
     state="$(json "$TMP/$pr.json" '"merged" if d.get("merged") else d["state"] + (" draft" if d.get("draft") else "")')"
     title="$(json "$TMP/$pr.json" 'd["title"]')"
     echo "  #$pr [$state] $title"
