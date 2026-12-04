@@ -49,6 +49,8 @@ This fork maintains three model-support patches on feature branches:
 
 To use them before they are merged, [`scripts/brew-apply-prs.sh`](scripts/brew-apply-prs.sh) applies open pull requests to a Homebrew oMLX install, with a check, a status report and a revert: `scripts/brew-apply-prs.sh 5436 5437 5455`. See [UPGRADE_info.md](UPGRADE_info.md).
 
+The script also applies single upstream commits as `c:<sha>`, for fixes that are on main but not in a release yet. For example, on oMLX 0.8.5 this makes oQ/oQe quantization work for Qwen4-35B-A3B and other models whose tokenizer ships custom code ([issue #5959](https://github.com/jundot/omlx/issues/5959)): `scripts/brew-apply-prs.sh c:46a31ded 5930`, then turn on Trust Remote Code for the source model.
+
 <p align="center">
   <img src="docs/images/omlx_dashboard.png" alt="oMLX Admin Dashboard" width="800">
 </p>
