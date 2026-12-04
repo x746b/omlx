@@ -1,5 +1,5 @@
 #!/bin/bash
-# brew-apply-prs.sh — apply open oMLX pull requests to a Homebrew oMLX install.
+# brew-apply-prs.sh — apply open oMLX pull requests (or single upstream commits) to a Homebrew oMLX install.
 #
 # Downloads each PR's diff from GitHub, keeps only the runtime files (omlx/*,
 # not tests or docs) and applies them to Homebrew's site-packages. Every change
@@ -8,6 +8,8 @@
 # Usage:
 #   brew-apply-prs.sh 5437 5455        # apply these PRs (stop the server first)
 #   brew-apply-prs.sh --check 5437     # only check that they apply; change nothing
+#   brew-apply-prs.sh c:46a31ded 5930  # c:SHA applies a single upstream commit (a fix
+#                                      # on main that has no PR); order is kept
 #   brew-apply-prs.sh --status         # what is applied, and whether an upgrade wiped it
 #   brew-apply-prs.sh --revert         # restore the backed-up files
 #
@@ -35,8 +37,8 @@ while [ $# -gt 0 ]; do
         --check) MODE="check"; shift ;;
         --status) MODE="status"; shift ;;
         --revert) MODE="revert"; shift ;;
-        -h|--help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        [0-9]*) PRS+=("$1"); shift ;;
+        -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        [0-9]*|c:[0-9a-f]*) PRS+=("$1"); shift ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
@@ -67,17 +69,27 @@ api() {
     curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/$1"
 }
 
+# An argument is a PR number or c:SHA for a single commit. key() is a file-safe
+# name, label() what we print.
+key() { echo "${1/:/-}"; }
+label() { case "$1" in c:*) echo "commit ${1#c:}" ;; *) echo "#$1" ;; esac; }
+
 # The web .diff URL sometimes returns 5xx while the API still works (GitHub outage
 # 2026-12-02), so retry it and then fall back to the API's diff media type.
 fetch_diff() {
-    local pr="$1" auth=()
+    local pr="$1" k web apipath auth=()
+    k="$(key "$pr")"
+    case "$pr" in
+        c:*) web="commit/${pr#c:}.diff"; apipath="commits/${pr#c:}" ;;
+        *)   web="pull/$pr.diff";        apipath="pulls/$pr" ;;
+    esac
     [ -n "${GITHUB_TOKEN:-}" ] && auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
     curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors \
-        "https://github.com/$REPO/pull/$pr.diff" -o "$TMP/$pr.diff" 2>/dev/null && return 0
-    echo "  (web diff for #$pr unavailable, using the API)" >&2
+        "https://github.com/$REPO/$web" -o "$TMP/$k.diff" 2>/dev/null && return 0
+    echo "  (web diff for $(label "$pr") unavailable, using the API)" >&2
     curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors ${auth[@]+"${auth[@]}"} \
         -H "Accept: application/vnd.github.diff" \
-        "https://api.github.com/repos/$REPO/pulls/$pr" -o "$TMP/$pr.diff"
+        "https://api.github.com/repos/$REPO/$apipath" -o "$TMP/$k.diff"
 }
 
 json() {  # json FILE EXPR — evaluate EXPR with `d` bound to the parsed file
@@ -129,7 +141,7 @@ case "$MODE" in
     revert) revert; exit 0 ;;
 esac
 
-[ ${#PRS[@]} -gt 0 ] || die "no PR numbers given (see --help)"
+[ ${#PRS[@]} -gt 0 ] || die "no PR numbers or c:SHA commits given (see --help)"
 if [ "$MODE" = "apply" ] && [ -f "$STATE/applied" ]; then
     die "PRs $(cat "$STATE/applied") are already applied; run --revert first"
 fi
@@ -137,13 +149,24 @@ fi
 # Fetch metadata, commits and diffs.
 echo "oMLX $VERSION (Homebrew), repo $REPO"
 for pr in "${PRS[@]}"; do
-    api "pulls/$pr" > "$TMP/$pr.json" || die "PR #$pr not found in $REPO"
-    api "pulls/$pr/commits?per_page=100" > "$TMP/$pr.commits.json"
-    json "$TMP/$pr.commits.json" '"\n".join(c["sha"] for c in d)' > "$TMP/$pr.shas"
-    fetch_diff "$pr" || die "cannot download the diff of PR #$pr"
-    state="$(json "$TMP/$pr.json" '"merged" if d.get("merged") else d["state"] + (" draft" if d.get("draft") else "")')"
-    title="$(json "$TMP/$pr.json" 'd["title"]')"
-    echo "  #$pr [$state] $title"
+    k="$(key "$pr")"
+    case "$pr" in
+        c:*)
+            api "commits/${pr#c:}" > "$TMP/$k.json" || die "commit ${pr#c:} not found in $REPO"
+            json "$TMP/$k.json" 'd["sha"]' > "$TMP/$k.shas"
+            state="commit"
+            title="$(json "$TMP/$k.json" 'd["commit"]["message"].splitlines()[0]')"
+            ;;
+        *)
+            api "pulls/$pr" > "$TMP/$k.json" || die "PR #$pr not found in $REPO"
+            api "pulls/$pr/commits?per_page=100" > "$TMP/$k.commits.json"
+            json "$TMP/$k.commits.json" '"\n".join(c["sha"] for c in d)' > "$TMP/$k.shas"
+            state="$(json "$TMP/$k.json" '"merged" if d.get("merged") else d["state"] + (" draft" if d.get("draft") else "")')"
+            title="$(json "$TMP/$k.json" 'd["title"]')"
+            ;;
+    esac
+    fetch_diff "$pr" || die "cannot download the diff of $(label "$pr")"
+    echo "  $(label "$pr") [$state] $title"
 done
 
 # Drop PRs contained in another listed PR (stacked branches).
@@ -152,13 +175,13 @@ for pr in "${PRS[@]}"; do
     inner=""
     for other in "${PRS[@]}"; do
         [ "$other" = "$pr" ] && continue
-        if [ -z "$(comm -23 <(sort "$TMP/$pr.shas") <(sort "$TMP/$other.shas"))" ] \
-           && [ "$(wc -l < "$TMP/$other.shas")" -gt "$(wc -l < "$TMP/$pr.shas")" ]; then
+        if [ -z "$(comm -23 <(sort "$TMP/$(key "$pr").shas") <(sort "$TMP/$(key "$other").shas"))" ] \
+           && [ "$(wc -l < "$TMP/$(key "$other").shas")" -gt "$(wc -l < "$TMP/$(key "$pr").shas")" ]; then
             inner="$other"; break
         fi
     done
     if [ -n "$inner" ]; then
-        echo "  skip #$pr: its commits are part of #$inner"
+        echo "  skip $(label "$pr"): its commits are part of $(label "$inner")"
     else
         SELECTED+=("$pr")
     fi
@@ -170,16 +193,17 @@ cp -R "$SITE/omlx" "$TMP/tree/omlx"
 find "$TMP/tree" -name __pycache__ -type d -prune -exec rm -rf {} +
 TO_APPLY=()
 for pr in ${SELECTED[@]+"${SELECTED[@]}"}; do
-    if (cd "$TMP/tree" && git apply --check --include='omlx/*' "$TMP/$pr.diff" 2>"$TMP/$pr.err"); then
-        (cd "$TMP/tree" && git apply --include='omlx/*' "$TMP/$pr.diff")
+    k="$(key "$pr")"
+    if (cd "$TMP/tree" && git apply --check --include='omlx/*' "$TMP/$k.diff" 2>"$TMP/$k.err"); then
+        (cd "$TMP/tree" && git apply --include='omlx/*' "$TMP/$k.diff")
         TO_APPLY+=("$pr")
-        echo "  ok   #$pr applies"
-    elif (cd "$TMP/tree" && git apply -R --check --include='omlx/*' "$TMP/$pr.diff" 2>/dev/null); then
-        echo "  skip #$pr: already in oMLX $VERSION"
+        echo "  ok   $(label "$pr") applies"
+    elif (cd "$TMP/tree" && git apply -R --check --include='omlx/*' "$TMP/$k.diff" 2>/dev/null); then
+        echo "  skip $(label "$pr"): already in oMLX $VERSION"
     else
-        echo "  FAIL #$pr does not apply to oMLX $VERSION:" >&2
-        sed 's/^/       /' "$TMP/$pr.err" >&2
-        die "nothing was changed. The PR needs a rebase onto this release."
+        echo "  FAIL $(label "$pr") does not apply to oMLX $VERSION:" >&2
+        sed 's/^/       /' "$TMP/$k.err" >&2
+        die "nothing was changed. It needs a rebase onto this release."
     fi
 done
 
@@ -192,8 +216,8 @@ fi
 # Back up every file the diffs touch, then install the checked tree's versions.
 mkdir -p "$STATE/backup"
 for pr in "${TO_APPLY[@]}"; do
-    grep -E '^\+\+\+ b/omlx/' "$TMP/$pr.diff" | sed 's|^+++ b/||'
-    grep -E '^--- a/omlx/' "$TMP/$pr.diff" | sed 's|^--- a/||'
+    grep -E '^\+\+\+ b/omlx/' "$TMP/$(key "$pr").diff" | sed 's|^+++ b/||'
+    grep -E '^--- a/omlx/' "$TMP/$(key "$pr").diff" | sed 's|^--- a/||'
 done | sort -u > "$STATE/files"
 while IFS= read -r rel; do
     if [ -f "$SITE/$rel" ]; then

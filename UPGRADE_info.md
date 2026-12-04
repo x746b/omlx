@@ -1,6 +1,8 @@
 # Homebrew oMLX with this fork's pull requests
 
-Updated 26 November 2026 (oMLX 0.8.4). Machine: M5 Max, 128 GB unified memory.
+Updated 5 December 2026 (oMLX 0.8.5). Machine: M5 Max, 128 GB unified memory.
+
+**Current (since 4 Dec 2026): oMLX 0.8.5, unpinned, patched with `c:46a31ded 5930` only.** These two make oQ/oQe quantization work for models whose tokenizer ships custom code, such as Qwen4-35B-A3B ([issue #5959](https://github.com/jundot/omlx/issues/5959)): commit [`46a31ded`](https://github.com/jundot/omlx/commit/46a31ded) on upstream main passes the model's *Trust Remote Code* setting to quant jobs, and [#5930](https://github.com/jundot/omlx/pull/5930) passes it to the oQe refinement tokenizer load (without it the run fails at the very end). Also turn on Trust Remote Code for the source model (Model Settings, then Save). Verified: oQ8e of Qwen4-35B-A3B BF16 in 22 min, 57.8 GB. The Ripple PRs below are no longer applied. Re-apply after every upgrade until `--check` reports both as already in.
 
 ## Setup
 
@@ -12,7 +14,7 @@ Updated 26 November 2026 (oMLX 0.8.4). Machine: M5 Max, 128 GB unified memory.
 | Splash (GGUF engine) | Homebrew `splash` (tap `incoai/tap`) | `brew upgrade`, independent of oMLX |
 | Settings, logs, models | `~/.omlx`, `~/AI/models` | untouched by all of the above |
 
-Open pull requests applied to the runtime:
+Ripple/MiMo pull requests applied up to oMLX 0.8.4 (history):
 
 | PR | Patch | Branch | State (26 Nov 2026) |
 |---|---|---|---|
@@ -27,8 +29,8 @@ Since 28 Nov 2026 only the Ripple PRs (#5436/#5437) are re-applied after upgrade
 ## The patch script
 
 ```sh
-scripts/brew-apply-prs.sh --check 5436 5437   # test only, changes nothing
-scripts/brew-apply-prs.sh 5436 5437           # apply (server stopped)
+scripts/brew-apply-prs.sh --check c:46a31ded 5930   # test only, changes nothing
+scripts/brew-apply-prs.sh c:46a31ded 5930           # apply (server stopped)
 scripts/brew-apply-prs.sh --status                 # what is applied; warns if an upgrade wiped it
 scripts/brew-apply-prs.sh --revert                 # restore Homebrew's original files
 ```
@@ -36,7 +38,7 @@ scripts/brew-apply-prs.sh --revert                 # restore Homebrew's original
 What it does:
 
 1. Finds Homebrew's oMLX (`brew --prefix omlx`) and its version.
-2. Downloads each PR's metadata, commit list and diff from GitHub (`GITHUB_TOKEN` optional, for the API rate limit).
+2. Downloads each PR's metadata, commit list and diff from GitHub (`GITHUB_TOKEN` optional, for the API rate limit). An argument `c:<sha>` stands for a single upstream commit (a fix on main without a PR); arguments are applied in the order given.
 3. Skips a PR whose commits are all inside another listed PR (stacked branches).
 4. Applies the diffs, in order, to a scratch copy of the `omlx` package. Only `omlx/*` paths; tests and docs are left out. A diff that is already present is skipped. If any diff fails, it stops and changes nothing.
 5. Backs up every file it will touch to `libexec/.omlx-prs/backup`, copies the patched files in, clears `__pycache__`, and checks that `omlx.cli` still imports.
@@ -58,13 +60,11 @@ brew info omlx | head -2                           # new stable version?
 gh release list -R jundot/omlx -L 3                # release notes: did any of the PRs land?
 
 # 2. Upgrade, keeping the old version's folder as a fallback.
-brew unpin omlx
-HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade omlx
-brew pin omlx
+HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade omlx   # oMLX is unpinned since 0.8.5
 
 # 3. Re-apply.
-scripts/brew-apply-prs.sh --check 5436 5437
-scripts/brew-apply-prs.sh 5436 5437
+scripts/brew-apply-prs.sh --check c:46a31ded 5930
+scripts/brew-apply-prs.sh c:46a31ded 5930
 scripts/brew-apply-prs.sh --status
 
 # 4. Start the server as usual and run the checks below.
@@ -72,7 +72,8 @@ scripts/brew-apply-prs.sh --status
 
 - A PR merged upstream and included in the release: the script reports "already in oMLX X" and skips it. Drop it from the command afterwards.
 - A PR that no longer applies: the script stops with the failing hunks and nothing changes. Rebase that branch onto the release in `~/opt/omlx`, push it (the PR diff updates), and rerun. Until then, either run the new version without that PR, or go back to the previous version (below).
-- `brew upgrade` (all formulas) and `brew reinstall omlx` also replace the patched files. `brew pin omlx` keeps the first from touching oMLX; after any reinstall, run `--status`.
+- `brew upgrade` (all formulas) and `brew reinstall omlx` also replace the patched files. oMLX is not pinned, so run `--status` after any of them.
+- 0.8.5's Homebrew install returned HTTP 500 on every route (fastapi 0.165.1 + opentelemetry-api 1.46.0, [#5962](https://github.com/jundot/omlx/issues/5962)). Fix: `uv pip install --python /opt/homebrew/opt/omlx/libexec/bin/python3 "opentelemetry-api==1.45.2"`, then remove the leftover `opentelemetry_api-1.46.0.dist-info` and `opentelemetry/logs` (Homebrew strips RECORD files, so the uninstall leaves them). An upgrade or reinstall may bring it back until a release pins the version ([#5963](https://github.com/jundot/omlx/pull/5963)).
 
 ### Going back to the previous version
 
