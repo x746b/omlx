@@ -212,11 +212,12 @@ Work on the PR branches in `~/opt/omlx` as before. Run tests against a release w
 git fetch upstream --tags
 git worktree add --detach ../omlx-test v0.8.4
 cd ../omlx-test && git cherry-pick d0121686 7c25ed2d 64b82ef0 d68029c4
-PYTHONPATH=$PWD ~/opt/omlx/.venv/bin/python3 -m pytest -q tests/test_ripple.py tests/test_moe_offload_compat.py
-cd ~/opt/omlx && git worktree remove ../omlx-test
+uv venv --python 3.11 .venv && uv pip install --python .venv/bin/python3 -e . pytest pytest-asyncio
+.venv/bin/python3 -m pytest -q tests/test_ripple.py tests/test_moe_offload_compat.py
+cd ~/opt/omlx && git worktree remove --force ../omlx-test && uv cache prune
 ```
 
-`~/opt/omlx/.venv` is a dev venv that borrows Homebrew oMLX's packages through `omlx-lab-runtime.pth`; it follows whatever Homebrew has installed.
+The test venv lives in the worktree and goes with it; `uv cache prune` drops the ~1.5 GB of wheels the install leaves in `~/.cache/uv`. (The old `~/opt/omlx/.venv`, which borrowed Homebrew oMLX's packages, was removed on 5 Dec 2026.)
 
 ## Optional: custom kernels
 
