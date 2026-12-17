@@ -10,6 +10,8 @@
 #   brew-apply-prs.sh --check 5437     # only check that they apply; change nothing
 #   brew-apply-prs.sh c:46a31ded 5930  # c:SHA applies a single upstream commit (a fix
 #                                      # on main that has no PR); order is kept
+#   brew-apply-prs.sh file:my.diff     # a local diff (e.g. a PR rebased onto this
+#                                      # release); same check, backup and revert
 #   brew-apply-prs.sh --status         # what is applied, and whether an upgrade wiped it
 #   brew-apply-prs.sh --revert         # restore the backed-up files
 #
@@ -39,6 +41,8 @@ while [ $# -gt 0 ]; do
         --revert) MODE="revert"; shift ;;
         -h|--help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         [0-9]*|c:[0-9a-f]*) PRS+=("$1"); shift ;;
+        file:?*) f="${1#file:}"; [ -f "$f" ] || die "no such diff file: $f"
+                 PRS+=("file:$(cd "$(dirname "$f")" && pwd -P)/$(basename "$f")"); shift ;;
         *) die "unknown argument: $1 (see --help)" ;;
     esac
 done
@@ -69,10 +73,10 @@ api() {
     curl -fsSL ${auth[@]+"${auth[@]}"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/$1"
 }
 
-# An argument is a PR number or c:SHA for a single commit. key() is a file-safe
-# name, label() what we print.
-key() { echo "${1/:/-}"; }
-label() { case "$1" in c:*) echo "commit ${1#c:}" ;; *) echo "#$1" ;; esac; }
+# An argument is a PR number, c:SHA for a single commit or file:PATH for a local
+# diff. key() is a file-safe name, label() what we print.
+key() { case "$1" in file:*) echo "file-$(basename "${1#file:}")" ;; *) echo "${1/:/-}" ;; esac; }
+label() { case "$1" in c:*) echo "commit ${1#c:}" ;; file:*) echo "file $(basename "${1#file:}")" ;; *) echo "#$1" ;; esac; }
 
 # The web .diff URL sometimes returns 5xx while the API still works (GitHub outage
 # 2026-12-02), so retry it and then fall back to the API's diff media type.
@@ -141,7 +145,7 @@ case "$MODE" in
     revert) revert; exit 0 ;;
 esac
 
-[ ${#PRS[@]} -gt 0 ] || die "no PR numbers or c:SHA commits given (see --help)"
+[ ${#PRS[@]} -gt 0 ] || die "no PR numbers, c:SHA commits or file:PATH diffs given (see --help)"
 if [ "$MODE" = "apply" ] && [ -f "$STATE/applied" ]; then
     die "PRs $(cat "$STATE/applied") are already applied; run --revert first"
 fi
@@ -151,6 +155,14 @@ echo "oMLX $VERSION (Homebrew), repo $REPO"
 for pr in "${PRS[@]}"; do
     k="$(key "$pr")"
     case "$pr" in
+        file:*)
+            cp "${pr#file:}" "$TMP/$k.diff"
+            : > "$TMP/$k.shas"
+            state="local"
+            title="${pr#file:}"
+            echo "  $(label "$pr") [$state] $title"
+            continue
+            ;;
         c:*)
             api "commits/${pr#c:}" > "$TMP/$k.json" || die "commit ${pr#c:} not found in $REPO"
             json "$TMP/$k.json" 'd["sha"]' > "$TMP/$k.shas"
@@ -175,6 +187,7 @@ for pr in "${PRS[@]}"; do
     inner=""
     for other in "${PRS[@]}"; do
         [ "$other" = "$pr" ] && continue
+        case "$pr$other" in *file:*) continue ;; esac   # local diffs have no commits
         if [ -z "$(comm -23 <(sort "$TMP/$(key "$pr").shas") <(sort "$TMP/$(key "$other").shas"))" ] \
            && [ "$(wc -l < "$TMP/$(key "$other").shas")" -gt "$(wc -l < "$TMP/$(key "$pr").shas")" ]; then
             inner="$other"; break

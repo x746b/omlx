@@ -51,6 +51,8 @@ To use them before they are merged, [`scripts/brew-apply-prs.sh`](scripts/brew-a
 
 The script also applies single upstream commits as `c:<sha>`, for fixes that are on main but not in a release yet. For example, on oMLX 0.8.5 this makes oQ/oQe quantization work for Qwen4-35B-A3B and other models whose tokenizer ships custom code ([issue #5959](https://github.com/jundot/omlx/issues/5959)): `scripts/brew-apply-prs.sh c:46a31ded 5930`, then turn on Trust Remote Code for the source model.
 
+When a pull request targets main but conflicts with the installed release, rebase it onto the release tag and apply the result as `file:<path>`. [`local-patches/`](local-patches/) keeps such diffs: on oMLX 0.8.6rc2, `scripts/brew-apply-prs.sh file:local-patches/pr6567-mistral_large5-on-0.8.6rc2.diff` adds Mistral 5 Nano (NemoChonk-Nano-95B-A7B) support from [upstream PR #6567](https://github.com/jundot/omlx/pull/6567).
+
 <p align="center">
   <img src="docs/images/omlx_dashboard.png" alt="oMLX Admin Dashboard" width="800">
 </p>
