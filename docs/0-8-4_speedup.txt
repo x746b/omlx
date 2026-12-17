@@ -1,0 +1,94 @@
+0.8.2:
+
+oMLX - LLM inference, optimized for your Mac
+https://github.com/jundot/omlx
+Benchmark Model: thinkingmachines_Inkling-2-Mini
+Engine: Auto
+Context: Code (Python)
+================================================================================
+
+Single Request Results
+--------------------------------------------------------------------------------
+Test                                TTFT(ms)    TPOT(ms)        PP TPS        TG TPS      E2E(s)    Throughput    Peak MLX
+PP1024/TG128                           656.5       19.34  1559.9 tok/s    52.1 tok/s       3.118   369.4 tok/s    21.37 GB
+PP4096/TG128                          2265.5       14.91  1808.0 tok/s    67.6 tok/s       4.164  1014.4 tok/s    23.57 GB
+PP8192/TG128                          4599.7       18.95  1781.0 tok/s    53.2 tok/s       7.011  1186.8 tok/s    24.72 GB
+PP16384/TG128                         9384.8       18.84  1745.8 tok/s    53.5 tok/s      11.783  1401.3 tok/s    26.76 GB
+PP32768/TG128                        20140.3       14.45  1627.0 tok/s    69.8 tok/s      21.980  1496.6 tok/s    29.66 GB
+
+Continuous Batching
+PP1024 / TG128
+--------------------------------------------------------------------------------
+Batch           TG TPS   Speedup        PP TPS    PP TPS/req    TTFT(ms)      E2E(s)
+1x          52.1 tok/s     1.00x  1559.9 tok/s  1559.9 tok/s       656.5       3.118
+2x          61.1 tok/s     1.17x  1603.0 tok/s   801.5 tok/s      1251.5       5.417
+4x          93.7 tok/s     1.80x  1575.5 tok/s   393.9 tok/s      2472.9       7.957
+
+
+0.8.4 - without patches
+
+oMLX - LLM inference, optimized for your Mac
+https://github.com/jundot/omlx
+Benchmark Model: thinkingmachines_Inkling-2-Mini
+Engine: Auto
+Context: Code (Python)
+================================================================================
+
+Single Request Results
+--------------------------------------------------------------------------------
+Test                                TTFT(ms)    TPOT(ms)        PP TPS        TG TPS      E2E(s)    Throughput    Peak MLX
+PP1024/TG128                           406.6       12.06  2518.2 tok/s    83.5 tok/s       1.944   592.7 tok/s    21.17 GB
+PP4096/TG128                          1279.5       11.91  3201.1 tok/s    84.7 tok/s       2.798  1509.7 tok/s    22.71 GB
+PP8192/TG128                          2492.1       13.17  3287.2 tok/s    76.5 tok/s       4.174  1993.4 tok/s    22.87 GB
+PP16384/TG128                         5248.4        9.71  3121.7 tok/s   103.8 tok/s       6.501  2539.7 tok/s    23.14 GB
+PP32768/TG128                        11255.0       10.14  2911.4 tok/s    99.4 tok/s      12.572  2616.6 tok/s    23.63 GB
+
+Continuous Batching
+PP1024 / TG128
+--------------------------------------------------------------------------------
+Batch           TG TPS   Speedup        PP TPS    PP TPS/req    TTFT(ms)      E2E(s)
+1x          83.5 tok/s     1.00x  2518.2 tok/s  2518.2 tok/s       406.6       1.944
+2x          87.5 tok/s     1.05x  2403.6 tok/s  1201.8 tok/s       837.1       3.744
+4x         120.8 tok/s     1.45x  2373.4 tok/s   593.4 tok/s      1638.6       5.883
+
+
+
+
+$ scripts/brew-apply-prs.sh 5436 5437 5455
+oMLX 0.8.4 (Homebrew), repo jundot/omlx
+  #5436 [open] Support Ripple-65B Preview in MLX serving and oQ quantization
+  #5437 [open draft] Enable single-request Ripple DFlash2 decoding on MLX
+  #5455 [open] Support SSD expert offload for MiMo V2 text models
+  skip #5436: its commits are part of #5437
+  ok   #5437 applies
+  ok   #5455 applies
+Applied PRs 5437 5455 to oMLX 0.8.4 (9 files, backups in /opt/homebrew/Cellar/omlx/0.8.4/libexec/.omlx-prs).
+Restart the oMLX server to load them.
+
+0.8.4 - patched
+
+oMLX - LLM inference, optimized for your Mac
+https://github.com/jundot/omlx
+Benchmark Model: thinkingmachines_Inkling-2-Mini
+Engine: Auto
+Context: Code (Python)
+================================================================================
+
+Single Request Results
+--------------------------------------------------------------------------------
+Test                                TTFT(ms)    TPOT(ms)        PP TPS        TG TPS      E2E(s)    Throughput    Peak MLX
+PP1024/TG128                           398.5       13.47  2569.8 tok/s    74.8 tok/s       2.116   544.5 tok/s    21.17 GB
+PP4096/TG128                          1285.7       12.13  3185.9 tok/s    83.1 tok/s       2.833  1491.1 tok/s    22.71 GB
+PP8192/TG128                          2550.0       13.98  3212.6 tok/s    72.1 tok/s       4.343  1915.7 tok/s    22.87 GB
+PP16384/TG128                         5244.7       12.02  3123.9 tok/s    83.8 tok/s       6.790  2431.8 tok/s    23.14 GB
+PP32768/TG128                        11156.3       11.38  2937.2 tok/s    88.5 tok/s      12.631  2604.4 tok/s    23.63 GB
+
+Continuous Batching
+PP1024 / TG128
+--------------------------------------------------------------------------------
+Batch           TG TPS   Speedup        PP TPS    PP TPS/req    TTFT(ms)      E2E(s)
+1x          74.8 tok/s     1.00x  2569.8 tok/s  2569.8 tok/s       398.5       2.116
+2x          94.2 tok/s     1.26x  2422.4 tok/s  1211.2 tok/s       830.1       3.531
+4x         116.1 tok/s     1.55x  2330.3 tok/s   582.6 tok/s      1670.3       6.082
+
+
