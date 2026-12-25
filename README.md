@@ -53,6 +53,17 @@ The script also applies single upstream commits as `c:<sha>`, for fixes that are
 
 When a pull request targets main but conflicts with the installed release, rebase it onto the release tag and apply the result as `file:<path>`. [`local-patches/`](local-patches/) keeps such diffs: on oMLX 0.8.6rc2, `scripts/brew-apply-prs.sh file:local-patches/pr6567-mistral_large5-on-0.8.6rc2.diff` adds Mistral 5 Nano (NemoChonk-Nano-95B-A7B) support from [upstream PR #6567](https://github.com/jundot/omlx/pull/6567).
 
+Diffs in `local-patches/` can also pin an open pull request to a tested commit, in case it changes later. On oMLX 0.8.9, these two are for Hy4.1 Flash and its built-in DFly2.1 drafter:
+
+- [`pr7000-hy41-dfly21-on-0.8.9.diff`](local-patches/pr7000-hy41-dfly21-on-0.8.9.diff) loads and runs the drafter. [Upstream PR #7000](https://github.com/jundot/omlx/pull/7000) at `e1c00847`
+- [`pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff`](local-patches/pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff) keeps the drafter in BF16 when quantizing, so apply it before building an oQ version. Without it, the drafter is written as 8-bit and PR #7000 refuses to load it. [Upstream PR #7038](https://github.com/jundot/omlx/pull/7038) at `d77ef717`
+
+```sh
+scripts/brew-apply-prs.sh file:local-patches/pr7000-hy41-dfly21-on-0.8.9.diff file:local-patches/pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff
+```
+
+Both apply to stock 0.8.9, and the Hy4 and oQ tests pass with them (851 tests). A full quantization and generation with real weights have not been tested here yet.
+
 <p align="center">
   <img src="docs/images/omlx_dashboard.png" alt="oMLX Admin Dashboard" width="800">
 </p>

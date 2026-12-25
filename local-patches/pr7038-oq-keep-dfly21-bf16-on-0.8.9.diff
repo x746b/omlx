@@ -1,0 +1,71 @@
+diff --git a/omlx/oq.py b/omlx/oq.py
+index d71cad7a4b..fa14801445 100644
+--- a/omlx/oq.py
++++ b/omlx/oq.py
+@@ -726,6 +726,21 @@ def _ernie5_5_fixed_spec(path: str, config: dict) -> dict | bool | None:
+     return dict(_ERNIE5_5_SOURCE_SPEC)
+ 
+ 
++def _is_hy_v4_dfly21_tensor(path: str, config: dict) -> bool:
++    # The DFly2.1 loader (Hy4.1 Flash) takes the drafter only in its release
++    # dtype. The fields below are the ones that loader uses to tell it from DFly2.
++    if not (_is_hy_v4_config(config) and _is_mtp_tensor(path)):
++        return False
++    fusion = config.get("dfly_mtp_fusion")
++    return bool(
++        config.get("dfly_sample_from_anchor")
++        or fusion == "fuse012"
++        or (fusion is None and config.get("dfly_use_mtp_fuse012"))
++        or config.get("dfly_enable_logit_correction")
++        or config.get("dfly_has_own_lm_head")
++    )
++
++
+ def _is_hy_v4_engram_table(path: str, config: dict) -> bool:
+     """Hy4-flash's hashed n-gram tables (about 31.7 GB each in BF16).
+ 
+@@ -816,6 +831,8 @@ def universal_quant_predicate(
+         return indexer_override
+     if _is_hy_v4_config(config) and path.endswith(_HY_V4_FP32_PROJECTIONS):
+         return False
++    if _is_hy_v4_dfly21_tensor(path, config):
++        return False
+ 
+     tc = config.get("text_config", {})
+     num_layers = config.get("num_hidden_layers") or tc.get("num_hidden_layers", 32)
+diff --git a/tests/test_oq.py b/tests/test_oq.py
+index cc94b5391d..d67b486c10 100644
+--- a/tests/test_oq.py
++++ b/tests/test_oq.py
+@@ -619,6 +619,31 @@ def test_null_num_experts_dense_model(self, module):
+         )
+         assert result is True  # should not crash on None > 0
+ 
++    @pytest.mark.parametrize(
++        "path",
++        [
++            "language_model.dfly.layers.0.mlp.gate_proj",
++            "language_model.dfly.logit_correction.out_proj",
++            "model.dfly_layers.0.mlp.down_proj",
++        ],
++    )
++    def test_hy41_dfly21_drafter_is_not_quantized(self, path, module):
++        dfly2 = {
++            "model_type": "hy_v4_flash",
++            "dfly_num_hidden_layers": 5,
++            "dfly_mtp_fusion": "slot0",
++            "text_config": {"num_hidden_layers": 42, "hidden_size": 3072},
++        }
++        dfly21 = {
++            **dfly2,
++            "dfly_mtp_fusion": "fuse012",
++            "dfly_sample_from_anchor": True,
++            "dfly_enable_logit_correction": True,
++        }
++        assert universal_quant_predicate(path, module, dfly21, 4) is False
++        assert universal_quant_predicate(path, module, dfly21, 8) is False
++        assert universal_quant_predicate(path, module, dfly2, 4) is not False
++
+ 
+ class TestMuseGlimmerQuantPredicate:
+     """Muse Glimmer (dense VLM, gated attention) predicate behavior."""

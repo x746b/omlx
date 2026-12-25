@@ -1,0 +1,2325 @@
+diff --git a/omlx/patches/hy_v4/config.py b/omlx/patches/hy_v4/config.py
+index fd8efd9afb..7d014728e0 100644
+--- a/omlx/patches/hy_v4/config.py
++++ b/omlx/patches/hy_v4/config.py
+@@ -268,20 +268,33 @@ class ModelConfig(BaseModelConfig):
+     image_start_token_id: int = 120118
+     image_end_token_id: int = 120119
+     eos_token_id: Any = None
+-    # DFly2 drafter shipped inside the checkpoint (model.dfly_layers.*).
++    # DFly drafter shipped inside the checkpoint (model.dfly_layers.*).
+     dfly_num_hidden_layers: int = 0
+     dfly_block_size: int | None = None
+     dfly_mask_token_id: int | None = None
+     dfly_target_kv_layers: list | None = None
+     dfly_target_index_layer: list | None = None
+     dfly_target_index_topk: int = 2048
++    dfly_sample_from_anchor: bool = False
++    dfly_enable_lm_head_fp32: bool | None = None
+     dfly_mtp_fusion: str | None = None
+-    dfly_enable_hidden_correction: bool = True
++    dfly_use_mtp_fuse012: bool = False
++    dfly_enable_hidden_correction: bool | None = None
++    dfly_hidden_correction_intermediate_size: int | None = None
++    dfly_enable_logit_correction: bool = False
++    dfly_logit_correction_intermediate_size: int | None = None
++    dfly_logit_correction_rank: int = 128
++    dfly_logit_correction_num_slots: int | None = None
++    dfly_enable_confidence_head: bool = False
++    dfly_confidence_head_with_lc: bool = False
+     dfly_context_local_window: int | None = None
+     dfly_attn_causal: bool = True
+     dfly_enable_ihc: bool = False
+     dfly_mlp_type: str = "dense"
+     speculative_config: dict | None = None
++    dfly_has_own_lm_head: bool = False
++    # mlx-vlm restores the target's quantization after transforming mixed weights.
++    quantization: dict | None = None
+ 
+     @classmethod
+     def from_dict(cls, params):
+diff --git a/omlx/patches/hy_v4/dfly.py b/omlx/patches/hy_v4/dfly.py
+index 495bf38137..d65b61e5e5 100644
+--- a/omlx/patches/hy_v4/dfly.py
++++ b/omlx/patches/hy_v4/dfly.py
+@@ -1,9 +1,9 @@
+ # SPDX-License-Identifier: Apache-2.0
+-"""DFly2, the block drafter shipped inside Hy4 and Hy4-flash checkpoints.
++"""DFly2 and DFly2.1, the block drafters in Hy4 and Hy4-flash checkpoints.
+ 
+ A draft block is ``[bonus, MASK x N]`` at positions ``a .. a+N``, where ``a``
+-is the bonus token's position. Slot 0 fuses the bonus embedding with the
+-target's final hidden state of the last committed row (``mtp_fusion``). Five
++is the bonus token's position. The bonus embedding and target's last committed
++hidden state are fused into slot 0, or slots 0-2 with ``fuse012``. Five
+ single-stream pre-norm layers run over the block; layer ``i`` attends to
+ 
+ * the latent KV cache of target layer ``dfly_target_kv_layers[i]`` at the
+@@ -12,9 +12,10 @@
+   top-k), and
+ * the block's own keys, causally.
+ 
+-The drafter keeps no KV cache of its own. Each draft slot ``k + 1`` is then
+-corrected with the previous token's embedding (``hidden_correction``) and
+-projected by the target LM head, so drafts are produced left to right.
++The drafter keeps no KV cache of its own. DFly2 corrects draft row ``k + 1``
++with the previous token's embedding before the shared LM head. DFly2.1
++samples draft ``k`` from row ``k`` (including the anchor), and corrects the
++logits with a low-rank, slot-scaled residual conditioned on the previous token.
+ """
+ 
+ from __future__ import annotations
+@@ -37,31 +38,150 @@ class DFlyConfig:
+     index_layers: tuple[int, ...]
+     ffn_width: int
+     post_proj_norm: bool
++    sample_from_anchor: bool = False
++    enable_lm_head_fp32: bool | None = None
++    use_mtp_fuse012: bool = False
++    enable_hidden_correction: bool = True
++    hidden_correction_intermediate_size: int | None = None
++    enable_logit_correction: bool = False
++    logit_correction_intermediate_size: int | None = None
++    logit_correction_rank: int = 128
++    logit_correction_num_slots: int = 0
++    enable_confidence_head: bool = False
++    confidence_head_with_lc: bool = False
++    has_own_lm_head: bool = False
+ 
+     @classmethod
+     def from_model(cls, config: ModelConfig, ffn_width: int, post_proj_norm: bool):
+-        n = int(config.dfly_num_hidden_layers or 0)
+-        kv = tuple(config.dfly_target_kv_layers or ())
+-        index = tuple(config.dfly_target_index_layer or kv)
+-        if not n or len(kv) != n or len(index) != n:
+-            raise ValueError("DFly needs one target KV and index layer per layer")
++        n = config.dfly_num_hidden_layers
++        if type(n) is not int or n < 1:
++            raise ValueError(
++                f"dfly_num_hidden_layers must be a positive integer, got {n!r}"
++            )
++        text = config.text_config
++        kinds = text.attention_kinds
++        # Hy4 shared layers inherit the last sparse indexer's selection.
++        first_indexed = next(
++            (
++                i
++                for i, kind in enumerate(kinds)
++                if kind == "sparse"
++                and (text.is_flash or text.indexer_types[i] == "full")
++            ),
++            len(kinds),
++        )
++        kv = config.dfly_target_kv_layers
++        index = config.dfly_target_index_layer
++        if index is None:
++            index = kv
++        for field, layers in (
++            ("dfly_target_kv_layers", kv),
++            ("dfly_target_index_layer", index),
++        ):
++            if not isinstance(layers, (list, tuple)) or len(layers) != n:
++                raise ValueError(f"{field} needs one target layer per DFly layer")
++            for layer in layers:
++                if type(layer) is not int or not 0 <= layer < len(kinds):
++                    raise ValueError(f"{field} has an invalid target layer: {layer!r}")
++                if kinds[layer] != "sparse":
++                    raise ValueError(f"{field} target layer {layer} is not sparse")
++                if field == "dfly_target_index_layer" and layer < first_indexed:
++                    raise ValueError(f"{field} layer {layer} has no index selection")
++        mask = config.dfly_mask_token_id
++        if type(mask) is not int or not 0 <= mask < text.vocab_size:
++            raise ValueError(
++                "dfly_mask_token_id must be an integer in the target vocabulary, "
++                f"got {mask!r}"
++            )
+         if config.dfly_context_local_window:
+             raise ValueError("DFly local-window context is not supported")
+         if not config.dfly_attn_causal or config.dfly_enable_ihc:
+             raise ValueError("Only the causal, single-stream DFly layout is supported")
+-        speculative = config.speculative_config or {}
+-        # Hy4-flash's config carries no block size; its serving default is 6.
+-        block = config.dfly_block_size or (
+-            int(speculative.get("num_speculative_tokens", 5)) + 1
+-        )
++        block = config.dfly_block_size
++        if block is None:
++            speculative = config.speculative_config
++            if speculative is not None and not isinstance(speculative, dict):
++                raise ValueError("speculative_config must be an object")
++            depth = (speculative or {}).get("num_speculative_tokens", 5)
++            if type(depth) is not int or depth < 1:
++                raise ValueError(
++                    f"num_speculative_tokens must be a positive integer, got {depth!r}"
++                )
++            block = depth + 1
++        elif type(block) is not int or block < 2:
++            raise ValueError(
++                f"dfly_block_size must be an integer of at least 2, got {block!r}"
++            )
++        for flag in (
++            "dfly_enable_hidden_correction",
++            "dfly_enable_logit_correction",
++            "dfly_sample_from_anchor",
++            "dfly_has_own_lm_head",
++            "dfly_enable_lm_head_fp32",
++            "dfly_use_mtp_fuse012",
++            "dfly_enable_confidence_head",
++            "dfly_confidence_head_with_lc",
++        ):
++            value = getattr(config, flag)
++            if value is None and flag in (
++                "dfly_enable_hidden_correction",
++                "dfly_enable_lm_head_fp32",
++            ):
++                continue
++            if not isinstance(value, bool):
++                raise ValueError(f"{flag} must be a boolean, got {value!r}")
++        fusion = config.dfly_mtp_fusion
++        if fusion is None:
++            fusion = "fuse012" if config.dfly_use_mtp_fuse012 else "slot0"
++        if fusion not in ("slot0", "fuse012"):
++            raise ValueError(f"Unsupported DFly fusion: {fusion!r}")
++        logit_correction = config.dfly_enable_logit_correction
++        hidden_correction = config.dfly_enable_hidden_correction
++        if hidden_correction is None:
++            hidden_correction = not logit_correction
++        if hidden_correction and logit_correction:
++            raise ValueError("DFly cannot enable both hidden and logit correction")
++        rank = config.dfly_logit_correction_rank
++        if type(rank) is not int or rank < 1:
++            raise ValueError(
++                "dfly_logit_correction_rank must be a positive integer, "
++                f"got {rank!r}"
++            )
++        slots = config.dfly_logit_correction_num_slots
++        if slots is None:
++            slots = 0
++        # Scales index draft tokens, not hidden rows, even with anchor sampling.
++        if logit_correction and (
++            type(slots) is not int or (slots != 0 and slots < block - 1)
++        ):
++            raise ValueError(
++                "dfly_logit_correction_num_slots must be 0 or an integer "
++                f"covering all {block - 1} drafts, got {slots!r}"
++            )
+         return cls(
+             layers=n,
+-            block_size=int(block),
+-            mask_token_id=int(config.dfly_mask_token_id),
+-            kv_layers=kv,
+-            index_layers=index,
++            block_size=block,
++            mask_token_id=mask,
++            kv_layers=tuple(kv),
++            index_layers=tuple(index),
+             ffn_width=ffn_width,
+             post_proj_norm=post_proj_norm,
++            sample_from_anchor=config.dfly_sample_from_anchor,
++            has_own_lm_head=config.dfly_has_own_lm_head,
++            enable_lm_head_fp32=config.dfly_enable_lm_head_fp32,
++            use_mtp_fuse012=fusion == "fuse012",
++            enable_hidden_correction=hidden_correction,
++            hidden_correction_intermediate_size=(
++                config.dfly_hidden_correction_intermediate_size
++            ),
++            enable_logit_correction=logit_correction,
++            logit_correction_intermediate_size=(
++                config.dfly_logit_correction_intermediate_size
++            ),
++            logit_correction_rank=rank,
++            logit_correction_num_slots=slots,
++            enable_confidence_head=config.dfly_enable_confidence_head,
++            confidence_head_with_lc=config.dfly_confidence_head_with_lc,
+         )
+ 
+ 
+@@ -170,40 +290,89 @@ def __call__(self, x, start, history):
+ 
+ 
+ class DFlyFusion(nn.Module):
+-    """Slot 0: ``E[bonus] + gate * eh_proj([enorm(E[bonus]), hnorm(h)])``."""
++    """Project the anchor once; apply per-channel gates to slot 0 or slots 0-2."""
+ 
+-    def __init__(self, args: TextConfig):
++    def __init__(self, args: TextConfig, use_fuse012: bool):
+         super().__init__()
+         d = args.hidden_size
++        self.use_fuse012 = use_fuse012
+         self.enorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
+         self.hnorm = nn.RMSNorm(d, eps=args.rms_norm_eps)
+         self.eh_proj = nn.Linear(2 * d, d, bias=False)
+         self.gate = mx.zeros((d,))
++        if use_fuse012:
++            self.gate1 = mx.zeros((d,))
++            self.gate2 = mx.zeros((d,))
+ 
+-    def __call__(self, anchor, hidden):
++    def __call__(self, x, hidden):
++        anchor = x[:, :1]
+         fused = self.eh_proj(
+             mx.concatenate([self.enorm(anchor), self.hnorm(hidden)], axis=-1)
+         )
+-        return anchor + self.gate * fused
+-
+-
+-class DFlyCorrection(nn.Module):
+-    """``h + down(silu(gate(z)) * up(z))`` with ``z = [hnorm(h), enorm(E[prev])]``."""
+-
+-    def __init__(self, args: TextConfig, width: int):
++        if not self.use_fuse012:
++            return mx.concatenate([anchor + self.gate * fused, x[:, 1:]], axis=1)
++        width = min(3, x.shape[1])
++        gates = mx.stack([self.gate, self.gate1, self.gate2])[:width]
++        # The reference uses addcmul with one cast back to the activation dtype.
++        delta = gates.astype(mx.float32) * fused.astype(mx.float32)
++        rows = x[:, :width].astype(mx.float32) + delta
++        return mx.concatenate([rows.astype(x.dtype), x[:, width:]], axis=1)
++
++
++class _DFlyConditionedProjection(nn.Module):
++    def __init__(self, args: TextConfig, width: int, output_size: int):
+         super().__init__()
+         d = args.hidden_size
+         self.hidden_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
+         self.embed_norm = nn.RMSNorm(d, eps=args.rms_norm_eps)
+         self.gate_proj = nn.Linear(2 * d, width, bias=False)
+         self.up_proj = nn.Linear(2 * d, width, bias=False)
+-        self.down_proj = nn.Linear(width, d, bias=False)
++        self.down_proj = nn.Linear(width, output_size, bias=False)
+ 
+-    def __call__(self, hidden, previous):
++    def _residual(self, hidden, previous):
+         z = mx.concatenate(
+             [self.hidden_norm(hidden), self.embed_norm(previous)], axis=-1
+         )
+-        return hidden + self.down_proj(nn.silu(self.gate_proj(z)) * self.up_proj(z))
++        return self.down_proj(nn.silu(self.gate_proj(z)) * self.up_proj(z))
++
++
++class DFlyCorrection(_DFlyConditionedProjection):
++    """Add the conditioned MLP residual in hidden space."""
++
++    def __init__(self, args: TextConfig, width: int):
++        super().__init__(args, width, args.hidden_size)
++
++    def __call__(self, hidden, previous):
++        return hidden + self._residual(hidden, previous)
++
++
++class DFlyLogitCorrection(_DFlyConditionedProjection):
++    """Project a slot-scaled, low-rank residual into the shared vocabulary."""
++
++    def __init__(self, args: TextConfig, cfg: DFlyConfig):
++        width = cfg.logit_correction_intermediate_size or args.hidden_size
++        rank = cfg.logit_correction_rank
++        super().__init__(args, width, rank)
++        self.out_proj = nn.Linear(rank, args.vocab_size, bias=False)
++        if cfg.logit_correction_num_slots:
++            self.slot_scale = mx.ones((cfg.logit_correction_num_slots,))
++
++    def __call__(self, hidden, previous, index):
++        low_rank = self._residual(hidden, previous)
++        if "slot_scale" in self:
++            low_rank = low_rank * self.slot_scale[index].astype(low_rank.dtype)
++        return self.out_proj(low_rank)
++
++
++class DFlyConfidenceHead(nn.Module):
++    """Checkpoint weights for the confidence predictor, not used to sample."""
++
++    def __init__(self, args: TextConfig, cfg: DFlyConfig):
++        super().__init__()
++        width = args.hidden_size
++        if cfg.enable_logit_correction and cfg.confidence_head_with_lc:
++            width += cfg.logit_correction_rank
++        self.proj = nn.Linear(width, 1)
+ 
+ 
+ class DFlyModel(nn.Module):
+@@ -212,8 +381,17 @@ def __init__(self, args: TextConfig, cfg: DFlyConfig, correction_width: int):
+         self.cfg = cfg
+         self.layers = [DFlyLayer(args, cfg) for _ in range(cfg.layers)]
+         self.final_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+-        self.mtp_fusion = DFlyFusion(args)
+-        self.hidden_correction = DFlyCorrection(args, correction_width)
++        self.mtp_fusion = DFlyFusion(args, cfg.use_mtp_fuse012)
++        if cfg.has_own_lm_head:
++            self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
++        if cfg.enable_hidden_correction:
++            self.hidden_correction = DFlyCorrection(
++                args, cfg.hidden_correction_intermediate_size or correction_width
++            )
++        if cfg.enable_logit_correction:
++            self.logit_correction = DFlyLogitCorrection(args, cfg)
++        if cfg.enable_confidence_head:
++            self.confidence_head = DFlyConfidenceHead(args, cfg)
+ 
+     def block_hidden(self, embed, target_hidden, bonus, start, histories, width):
+         """Final-normed hidden of the block ``[bonus, MASK x (width - 1)]``.
+@@ -229,13 +407,21 @@ def block_hidden(self, embed, target_hidden, bonus, start, histories, width):
+             axis=1,
+         )
+         x = embed(ids)
+-        first = self.mtp_fusion(x[:, :1], target_hidden.astype(x.dtype))
+-        x = mx.concatenate([first, x[:, 1:]], axis=1)
++        x = self.mtp_fusion(x, target_hidden.astype(x.dtype))
+         for layer, history in zip(self.layers, histories):
+             x = layer(x, start, history)
+         return self.final_norm(x)
+ 
+     def correct(self, embed, hidden, previous):
+         """Hidden of one draft slot corrected with its previous token."""
++        if not self.cfg.enable_hidden_correction:
++            return hidden
+         prev = embed(previous.reshape(-1, 1).astype(mx.int32))[:, 0]
+         return self.hidden_correction(hidden, prev.astype(hidden.dtype))
++
++    def correct_logits(self, embed, hidden, previous, index, logits):
++        """Correct [B, V] logits for zero-based draft index using [B, D] hidden."""
++        if not self.cfg.enable_logit_correction:
++            return logits
++        prev = embed(previous.astype(mx.int32)).astype(hidden.dtype)
++        return logits + self.logit_correction(hidden, prev, index).astype(logits.dtype)
+diff --git a/omlx/patches/hy_v4/language.py b/omlx/patches/hy_v4/language.py
+index 6fdc736d06..e616ae0ec4 100644
+--- a/omlx/patches/hy_v4/language.py
++++ b/omlx/patches/hy_v4/language.py
+@@ -14,6 +14,7 @@
+ 
+ from ...oqh.modules import OqhAffineSwitchLinear
+ from ...oqh.trellis import TrellisExperts
++from ..deepseek_v4 import verify_qmv
+ from ..deepseek_v4.switch_layers import QuantizedSwitchLinear, SwitchGLU
+ from ..deepseek_v41.mtp import AcceptanceDepthController
+ from ..mlx_lm_mtp.cache_rollback import _is_decode_consistent_armed, _is_undo_armed
+@@ -337,6 +338,36 @@ def set_dspark_verify_armed(flag: bool) -> None:
+     verify_dispatch.set_armed(flag)
+ 
+ 
++def _dfly_block(host, hidden, anchor, start, histories, width):
++    draft = host.dfly
++    block = draft.block_hidden(
++        host.model.embed_tokens, hidden, anchor, start, histories, width
++    )
++    cfg = draft.cfg
++    if (
++        width < 2
++        or not cfg.sample_from_anchor
++        or not cfg.enable_logit_correction
++        or cfg.enable_hidden_correction
++        or cfg.enable_lm_head_fp32 is not False
++        or host.training
++        or block.shape[0] != 1
++        or block.dtype != mx.bfloat16
++        or mx.default_device() != mx.gpu
++        or not verify_dispatch._supported_gpu(draft_projection=True)
++    ):
++        return block
++    if not cfg.has_own_lm_head and host.config.tie_word_embeddings:
++        return block
++    head = draft.lm_head if cfg.has_own_lm_head else host.lm_head
++    if not isinstance(head, nn.Linear) or not verify_qmv.dense_eligible(
++        head, block, max_rows=cfg.block_size - 1
++    ):
++        return block
++    # Only the base projection is independent of the sampled token.
++    return block, exact._dense_rows(head, block)
++
++
+ class LanguageModel(nn.Module):
+     """Hy4 text model, also the embedded-drafter host for oMLX's MTP loop.
+ 
+@@ -403,15 +434,16 @@ def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth):
+             or hidden is None
+             or hidden.shape[:2] != (1, width)
+             or hidden.dtype != mx.bfloat16
+-            or not 2 <= width <= 6
+-            or not 1 <= depth <= 5
++            or not 2 <= width <= self.dfly.cfg.block_size
++            or not 1 <= depth < self.dfly.cfg.block_size
+             or self.training
+             or mx.default_device() != mx.gpu
+             or not verify_dispatch._supported_gpu()
+         ):
+             return None
+ 
+-        extent = _latent_cache(cache[0])
++        dfly = self.dfly
++        extent = _latent_cache(cache[dfly.cfg.kv_layers[0]])
+         padded_end = getattr(extent, "_idx", None)
+         left = getattr(extent, "left_padding", None)
+         if padded_end is None:
+@@ -422,7 +454,6 @@ def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth):
+         # num_drafts - row. The retained keys themselves are unchanged.
+         first = left.reshape(1) if left is not None else mx.zeros((1,), dtype=mx.int32)
+         end = padded_end - num_drafts + row
+-        dfly = self.dfly
+         histories = []
+         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
+             kv = _latent_cache(cache[kv_layer])
+@@ -448,17 +479,17 @@ def dspark_prepare_block(self, cache, hidden, row, anchor, num_drafts, depth):
+         if self._position_delta.value is not None:
+             start = start + self._position_delta.value
+         return partial(
+-            dfly.block_hidden,
+-            self.model.embed_tokens,
++            _dfly_block,
++            self,
+             mx.take(hidden, row, axis=1),
+             anchor,
+             start,
+             histories,
+-            depth + 1,
++            depth + int(not dfly.cfg.sample_from_anchor),
+         )
+ 
+     def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
+-        """Final-normed hidden of one draft block.
++        """Final-normed draft rows, optionally paired with their base logits.
+ 
+         ``hidden_rows`` ends with the target's post-norm hidden of the row
+         that produced ``anchor``; the target caches were already rolled back,
+@@ -468,8 +499,14 @@ def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
+         if target is None:
+             raise RuntimeError("DFly2 needs a target forward before drafting")
+         dfly = self.dfly
+-        width = 1 + int(draft_length or dfly.cfg.block_size - 1)
+-        first, end = _cache_extent(_latent_cache(target[0]))
++        # Only DFly2 needs a separate anchor row before the first prediction.
++        depth = (
++            int(draft_length) if draft_length is not None else dfly.cfg.block_size - 1
++        )
++        if not 1 <= depth < dfly.cfg.block_size:
++            raise ValueError("Draft length exceeds the configured DFly slots")
++        width = depth + int(not dfly.cfg.sample_from_anchor)
++        first, end = _cache_extent(_latent_cache(target[dfly.cfg.kv_layers[0]]))
+         row = hidden_rows.shape[1] - 1
+         histories = []
+         for kv_layer, index_layer in zip(dfly.cfg.kv_layers, dfly.cfg.index_layers):
+@@ -492,8 +529,8 @@ def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
+         if self._position_delta.value is not None:
+             # Image context: the anchor's position is its slot plus the delta.
+             start = start + self._position_delta.value
+-        block = dfly.block_hidden(
+-            self.model.embed_tokens,
++        block = _dfly_block(
++            self,
+             hidden_rows[:, -1:],
+             anchor.reshape(-1)[:1],
+             start,
+@@ -504,10 +541,30 @@ def dspark_forward(self, hidden_rows, anchor, cache=None, *, draft_length=None):
+ 
+     def dspark_step_logits(self, block, index, previous):
+         """Logits of draft slot ``index`` corrected with the previous token."""
+-        hidden = self.dfly.correct(
+-            self.model.embed_tokens, block[:, index + 1], previous
+-        )
+-        return self.project(hidden)
++        draft = self.dfly
++        cfg = draft.cfg
++        if isinstance(block, tuple):
++            rows, base = block
++            return draft.correct_logits(
++                self.model.embed_tokens, rows[:, index], previous, index, base[:, index]
++            )
++        hidden = block[:, index + int(not cfg.sample_from_anchor)]
++        if cfg.enable_hidden_correction:
++            hidden = draft.correct(self.model.embed_tokens, hidden, previous)
++
++        if cfg.has_own_lm_head:
++            head = draft.lm_head
++            if cfg.enable_lm_head_fp32:
++                logits = exact.fp32_head(head, hidden)
++            else:
++                logits = exact.linear(head, hidden)
++        else:
++            logits = self.project(hidden, fp32=cfg.enable_lm_head_fp32)
++        if cfg.enable_logit_correction:
++            logits = draft.correct_logits(
++                self.model.embed_tokens, hidden, previous, index, logits
++            )
++        return logits
+ 
+     def mtp_partial_rollback(self, cache, accepted: int, num_drafts: int) -> bool:
+         """Drop the rejected drafts from every target cache.
+@@ -588,15 +645,17 @@ def _note_position_delta(self, positions, cache, length: int) -> None:
+             delta = positions.planes[0, :1, -1] - (slot + length - 1)
+         self._position_delta.value = delta
+ 
+-    def project(self, hidden: mx.array) -> mx.array:
++    def project(self, hidden: mx.array, *, fp32: bool | None = None) -> mx.array:
++        if fp32 is None:
++            fp32 = self.config.enable_lm_head_fp32
+         head = (
+             self.model.embed_tokens.as_linear
+             if self.config.tie_word_embeddings
+             else self.lm_head
+         )
+-        if self.config.enable_lm_head_fp32 and isinstance(head, nn.Linear):
++        if fp32 and isinstance(head, nn.Linear):
+             return exact.fp32_head(head, hidden)
+-        if self.config.enable_lm_head_fp32:
++        if fp32:
+             hidden = hidden.astype(mx.float32)
+         return exact.linear(head, hidden)
+ 
+diff --git a/omlx/patches/hy_v4/model.py b/omlx/patches/hy_v4/model.py
+index e06dff5428..4cb8786ba3 100644
+--- a/omlx/patches/hy_v4/model.py
++++ b/omlx/patches/hy_v4/model.py
+@@ -3,7 +3,7 @@
+ 
+ Registered as ``mlx_vlm.models.hy_v4_vl`` and ``mlx_vlm.models.hy_v4_flash``.
+ Image features replace the image placeholder slots of the prompt embeddings;
+-the prompt's rotary positions come from ``rope_index``. The DFly2 drafter is
++the prompt's rotary positions come from ``rope_index``. The DFly drafter is
+ attached as ``language_model.dfly`` when the checkpoint ships it.
+ """
+ 
+@@ -34,12 +34,18 @@
+ _SKIPPED_PREFIXES = (
+     "visual.",
+     "model.mtp_layers.",
+-    "model.dfly_layers.confidence_head.",
+ )
+ _VISION_PREFIX = "vit."
+ _DFLY_PREFIX = "model.dfly_layers."
++_DFLY_CONFIDENCE_PREFIX = _DFLY_PREFIX + "confidence_head."
++_MLX_DFLY_PREFIX = "language_model.dfly."
+ _EXPERT_NAMES = ("gate_proj", "up_proj", "down_proj")
+ _DFLY_FFN_RATIO = 3
++_DFLY_CORRECTION_GROUP = 128
++_DFLY_CORRECTION_PROJECTIONS = (*_EXPERT_NAMES, "out_proj")
++_FLOAT_DTYPES = (mx.bfloat16, mx.float16, mx.float32)
++# oQ's streaming discovery supplies logical safetensors dtype names.
++_DFLY_DENSE_DTYPES = (*_FLOAT_DTYPES, "BF16", "F16", "F32")
+ 
+ 
+ # Float tensors oQ keeps at their checkpoint precision (FP32): the
+@@ -130,6 +136,198 @@ def _split_kv_b(weights, layer, args, prefix=None, dims=None):
+     weights[f"{prefix}.unembed_out.weight"] = mx.contiguous(w[:, nope:, :])
+ 
+ 
++def _has_native_dfly(config: ModelConfig) -> bool:
++    return (
++        config.dfly_sample_from_anchor
++        or config.dfly_mtp_fusion == "fuse012"
++        or (config.dfly_mtp_fusion is None and config.dfly_use_mtp_fuse012)
++        or config.dfly_enable_logit_correction
++        or config.dfly_has_own_lm_head
++    )
++
++
++def _dfly_config(config: ModelConfig) -> DFlyConfig:
++    text = config.text_config
++    cfg = DFlyConfig.from_model(
++        config, _DFLY_FFN_RATIO * text.hidden_size, post_proj_norm=text.is_flash
++    )
++    # Legacy DFly2 loads and converted checkpoints omitted these unused weights.
++    if not _has_native_dfly(config):
++        cfg.enable_confidence_head = False
++    return cfg
++
++
++def _detach_dfly(lm):
++    if isinstance(lm, nn.Module) and "dfly" in lm:
++        lm.configure_mtp(False)
++        for layer in lm.layers:
++            layer.self_attn._captured_topk = None
++        lm._dfly_cache = None
++        del lm["dfly"]
++
++
++def _check_dfly_scale(key, scale, shape):
++    if scale.shape != shape or scale.dtype not in _FLOAT_DTYPES:
++        raise ValueError(f"{key} must be a floating scale of shape {shape}")
++    if not mx.all(mx.isfinite(scale) & (scale >= 0)).item():
++        raise ValueError(f"{key} must contain finite nonnegative scales")
++
++
++def _decode_dfly_fp8(weights, prefix):
++    for key in list(weights):
++        base = _fp8_scale_base(key)
++        if base is None:
++            continue
++        weight = weights.get(base)
++        if (
++            weight is None
++            or weight.ndim != 2
++            or weight.dtype != mx.uint8
++            or (base == prefix + "lm_head.weight" and key != base + "_scale")
++        ):
++            raise ValueError(f"{base} has an unsupported or duplicate FP8 scale: {key}")
++        grid = tuple((n + _FP8_BLOCK - 1) // _FP8_BLOCK for n in weight.shape)
++        _check_dfly_scale(key, weights[key], grid)
++        weights[base] = dequantize_block_fp8(weight, weights.pop(key))
++
++
++def _prepare_dfly_correction(weights, base, shape, converted):
++    key = base + "weight"
++    scales, biases = base + "scales", base + "biases"
++    packed, scale, meta = (
++        base + suffix for suffix in ("weight_packed", "weight_scale", "weight_shape")
++    )
++    raw = packed in weights or meta in weights
++    if not raw and scales not in weights and biases not in weights:
++        return False
++    rows, cols = shape
++    group = _DFLY_CORRECTION_GROUP
++    if cols % group:
++        raise ValueError(f"{base} has a partial INT4 group at input width {cols}")
++    storage_shape = (rows, cols // 8)
++    scale_shape = (rows, cols // group)
++    if raw:
++        if (
++            converted
++            or not all(k in weights for k in (packed, scale, meta))
++            or any(k in weights for k in (key, scales, biases, key + "_scale_inv"))
++        ):
++            raise ValueError(f"{base} has incomplete or conflicting packed INT4 weights")
++        logical = weights[meta]
++        if (
++            logical.shape != (2,)
++            or logical.dtype != mx.int64
++            or tuple(logical.tolist()) != shape
++        ):
++            raise ValueError(f"{meta} must be int64 and describe logical shape {shape}")
++        word = weights[packed]
++        if word.dtype != mx.int32 or word.shape != storage_shape:
++            raise ValueError(f"{packed} must be int32 with shape {storage_shape}")
++        weights[key] = weights.pop(packed).view(mx.uint32)
++        weights[scales] = weights.pop(scale)
++        del weights[meta]
++    else:
++        if not all(k in weights for k in (key, scales, biases)):
++            raise ValueError(f"{base} requires an affine INT4 weight/scales/biases triplet")
++        word = weights[key]
++        if word.dtype != mx.uint32 or word.shape != storage_shape:
++            raise ValueError(f"{key} must be uint32 with shape {storage_shape}")
++    _check_dfly_scale(scales, weights[scales], scale_shape)
++    # Compressed-tensors uses offset-binary nibbles (signed value = code - 8).
++    offset = -8 * weights[scales]
++    if raw:
++        if not mx.all(mx.isfinite(offset)).item():
++            raise ValueError(f"{scales} produce non-finite affine offsets")
++        weights[biases] = offset
++    else:
++        bias = weights[biases]
++        if (
++            bias.shape != scale_shape
++            or bias.dtype != weights[scales].dtype
++            or not mx.all(mx.isfinite(bias) & (bias == offset)).item()
++        ):
++            raise ValueError(f"{biases} must be finite symmetric INT4 offsets")
++    return True
++
++
++def _native_dfly_shapes(args, cfg, dims, converted):
++    d, width = args.hidden_size, cfg.ffn_width
++    q_rank, kv_rank = args.q_lora_rank, args.kv_lora_rank
++    heads, nope, rope, value = dims
++    layer = {
++        "input_layernorm.weight": (d,),
++        "post_attention_layernorm.weight": (d,),
++        "mlp.gate_proj.weight": (width, d),
++        "mlp.up_proj.weight": (width, d),
++        "mlp.down_proj.weight": (d, width),
++        "self_attn.q_a_proj.weight": (q_rank, d),
++        "self_attn.q_a_layernorm.weight": (q_rank,),
++        "self_attn.q_b_proj.weight": (heads * (nope + rope), q_rank),
++        "self_attn.kv_a_proj_with_mqa.weight": (kv_rank + rope, d),
++        "self_attn.kv_a_layernorm.weight": (kv_rank,),
++        "self_attn.kv_b_proj.weight": (heads * (nope + value), kv_rank),
++        "self_attn.learnable_sink_param": (heads,),
++        "self_attn.linear_gate.weight": (heads * value, d),
++        "self_attn.o_proj.weight": (d, heads * value),
++    }
++    if cfg.post_proj_norm:
++        layer["self_attn.post_proj_norm.weight"] = (d,)
++    if converted:
++        del layer["self_attn.kv_b_proj.weight"]
++        layer["self_attn.embed_q.weight"] = (heads, kv_rank, nope)
++        layer["self_attn.unembed_out.weight"] = (heads, value, kv_rank)
++
++    expected = {
++        "final_norm.weight": (d,),
++        "mtp_fusion.eh_proj.weight": (d, 2 * d),
++        "mtp_fusion.enorm.weight": (d,),
++        "mtp_fusion.hnorm.weight": (d,),
++        "mtp_fusion.gate": (d,),
++    }
++    if cfg.use_mtp_fuse012:
++        expected["mtp_fusion.gate1"] = expected["mtp_fusion.gate2"] = (d,)
++    if cfg.has_own_lm_head:
++        expected["lm_head.weight"] = (args.vocab_size, d)
++    if cfg.enable_hidden_correction:
++        width = cfg.hidden_correction_intermediate_size or d
++        expected.update(
++            {
++                "hidden_correction.hidden_norm.weight": (d,),
++                "hidden_correction.embed_norm.weight": (d,),
++                "hidden_correction.gate_proj.weight": (width, 2 * d),
++                "hidden_correction.up_proj.weight": (width, 2 * d),
++                "hidden_correction.down_proj.weight": (d, width),
++            }
++        )
++    if cfg.enable_logit_correction:
++        width = cfg.logit_correction_intermediate_size or d
++        rank = cfg.logit_correction_rank
++        slots = cfg.logit_correction_num_slots
++        expected.update(
++            {
++                "logit_correction.hidden_norm.weight": (d,),
++                "logit_correction.embed_norm.weight": (d,),
++                "logit_correction.gate_proj.weight": (width, 2 * d),
++                "logit_correction.up_proj.weight": (width, 2 * d),
++                "logit_correction.down_proj.weight": (rank, width),
++                "logit_correction.out_proj.weight": (args.vocab_size, rank),
++            }
++        )
++        if slots:
++            expected["logit_correction.slot_scale"] = (slots,)
++    if cfg.enable_confidence_head:
++        width = d
++        if cfg.enable_logit_correction and cfg.confidence_head_with_lc:
++            width += cfg.logit_correction_rank
++        expected["confidence_head.proj.weight"] = (1, width)
++        expected["confidence_head.proj.bias"] = (1,)
++    layers = "layers." if converted else ""
++    expected.update(
++        {f"{layers}{i}.{key}": shape for i in range(cfg.layers) for key, shape in layer.items()}
++    )
++    return expected
++
++
+ class Model(nn.Module):
+     def __init__(self, config: ModelConfig):
+         super().__init__()
+@@ -145,11 +343,7 @@ def __init__(self, config: ModelConfig):
+         )
+         if config.dfly_num_hidden_layers:
+             text = config.text_config
+-            # Both releases size the draft FFN at 3x and the correction MLP at
+-            # 1x the hidden size; sanitize checks the shapes.
+-            dfly = DFlyConfig.from_model(
+-                config, _DFLY_FFN_RATIO * text.hidden_size, post_proj_norm=text.is_flash
+-            )
++            dfly = _dfly_config(config)
+             self.language_model.dfly = DFlyModel(text, dfly, text.hidden_size)
+             self.language_model.configure_mtp(is_mtp_active(), get_mtp_depth())
+             self.language_model._omlx_mtp_depth_fixed = is_mtp_depth_fixed()
+@@ -215,11 +409,25 @@ def __call__(self, input_ids, pixel_values=None, mask=None, cache=None, **kwargs
+         return self.language_model(input_ids, cache=cache, **kwargs)
+ 
+     def sanitize(self, weights: dict) -> dict:
++        draft = {k: v for k, v in weights.items() if k.startswith(_DFLY_PREFIX)}
++        converted = {k: v for k, v in weights.items() if k.startswith(_MLX_DFLY_PREFIX)}
++        if draft and converted:
++            raise ValueError("Checkpoint mixes raw and sanitized DFly weights")
++        if converted:
++            self._sanitize_dfly(converted, _MLX_DFLY_PREFIX)
++        elif not draft:
++            _detach_dfly(self.language_model)
++        out = self._sanitize_dfly(draft, _DFLY_PREFIX) if draft else {}
+         if any(k.startswith("language_model.") for k in weights):
+-            return weights
++            if not draft:
++                return weights
++            target = {k: v for k, v in weights.items() if not k.startswith(_DFLY_PREFIX)}
++            return {**target, **out}
+         args = self.config.text_config
+         weights = {
+-            k: v for k, v in weights.items() if not k.startswith(_SKIPPED_PREFIXES)
++            k: v
++            for k, v in weights.items()
++            if not k.startswith(_SKIPPED_PREFIXES + (_DFLY_PREFIX,))
+         }
+         self._sanitize_vision(weights)
+         # mlx-vlm's FP8 transform already turned 2D block-FP8 linears into
+@@ -233,11 +441,9 @@ def sanitize(self, weights: dict) -> dict:
+         for i in range(args.num_hidden_layers):
+             _sanitize_experts(weights, i, args, experts_mxfp8)
+             _split_kv_b(weights, i, args)
+-        self._sanitize_dfly(weights, args)
+ 
+-        out = {}
+         for k, v in weights.items():
+-            if k.startswith(("model.", "lm_head.", "dfly.")):
++            if k.startswith(("model.", "lm_head.")):
+                 k = "language_model." + k
+             out[k] = v
+         return out
+@@ -262,35 +468,91 @@ def _sanitize_vision(self, weights):
+                     value = value.reshape(value.shape[0], -1)
+             weights[name] = value
+ 
+-    def _sanitize_dfly(self, weights, args):
+-        """Rename ``model.dfly_layers.*`` and detach the drafter when absent.
++    def _sanitize_dfly(self, weights, prefix):
++        config = self.config
++        args = config.text_config
++        dims = args.head_dims(args.attention_kinds.index("sparse"))
++        converted = prefix == _MLX_DFLY_PREFIX
++        native = _has_native_dfly(config)
++        packed = {}
++        if native:
++            cfg = _dfly_config(config)
++            shapes = _native_dfly_shapes(args, cfg, dims, converted)
++            if cfg.enable_logit_correction:
++                for name in _DFLY_CORRECTION_PROJECTIONS:
++                    path = f"logit_correction.{name}."
++                    shape = shapes[path + "weight"]
++                    if _prepare_dfly_correction(weights, prefix + path, shape, converted):
++                        packed[path + "weight"] = (name, shape)
++        elif not converted:
++            weights = {
++                k: v for k, v in weights.items() if not k.startswith(_DFLY_CONFIDENCE_PREFIX)
++            }
++        if not converted:
++            _decode_dfly_fp8(weights, prefix)
++
++        if native:
++            expected = {prefix + name for name in shapes}
++            for name, shape in shapes.items():
++                key = prefix + name
++                if name in packed:
++                    base = key.removesuffix("weight")
++                    expected.update((base + "scales", base + "biases"))
++                    continue
++                if key not in weights:
++                    raise ValueError(f"Missing DFly2.1 weight: {key}")
++                value = weights[key]
++                dtypes = (mx.bfloat16, "BF16") if name == "lm_head.weight" else _DFLY_DENSE_DTYPES
++                if value.dtype not in dtypes:
++                    raise ValueError(f"{key} has unsupported dtype {value.dtype}")
++                if value.shape != shape:
++                    raise ValueError(f"{key} has shape {value.shape}, expected {shape}")
++            extra = weights.keys() - expected
++            if extra:
++                raise ValueError(f"Unexpected DFly2.1 weights: {', '.join(sorted(extra))}")
++        else:
++            for key, value in weights.items():
++                if key.startswith(prefix + "lm_head."):
++                    raise ValueError(f"Unexpected DFly lm_head weight: {key}")
++                if value.dtype not in _DFLY_DENSE_DTYPES or key.endswith((".scales", ".biases")):
++                    raise ValueError(f"{key} has unsupported dtype or storage")
++            layer = "layers.0" if converted else "0"
++            expected_rows = {
++                f"{layer}.mlp.gate_proj.weight": _DFLY_FFN_RATIO * args.hidden_size,
++                "hidden_correction.gate_proj.weight": (
++                    config.dfly_hidden_correction_intermediate_size or args.hidden_size
++                ),
++            }
++            for name, rows in expected_rows.items():
++                key = prefix + name
++                got = weights.get(key)
++                if got is not None and got.shape[0] != rows:
++                    raise ValueError(f"{key} has {got.shape[0]} rows, expected {rows}")
+ 
+-        oQ runs sanitize on a proxy without modules, so the layout comes from
+-        the config.
+-        """
+-        names = [k for k in weights if k.startswith(_DFLY_PREFIX)]
+         lm = self.language_model
+-        if not names:
+-            if isinstance(lm, nn.Module) and "dfly" in lm:
+-                del lm["dfly"]
+-                lm.configure_mtp(False)
+-            return
+-        for key in names:
+-            rest = key[len(_DFLY_PREFIX) :]
+-            if rest[0].isdigit():
+-                rest = "layers." + rest
+-            weights["dfly." + rest] = weights.pop(key)
+-        # Draft layers have the shape of the target's sparse attention layers.
+-        dims = args.head_dims(args.attention_kinds.index("sparse"))
+-        for i in range(int(self.config.dfly_num_hidden_layers)):
+-            _split_kv_b(
+-                weights, i, args, prefix=f"dfly.layers.{i}.self_attn", dims=dims
+-            )
+-        expected = {
+-            "dfly.layers.0.mlp.gate_proj.weight": _DFLY_FFN_RATIO * args.hidden_size,
+-            "dfly.hidden_correction.gate_proj.weight": args.hidden_size,
+-        }
+-        for name, rows in expected.items():
+-            got = weights.get(name)
+-            if got is not None and got.shape[0] != rows:
+-                raise ValueError(f"{name} has {got.shape[0]} rows, expected {rows}")
++        if packed and isinstance(lm, nn.Module) and "dfly" in lm:
++            correction = lm.dfly.logit_correction
++            # Install only these modules before mlx-vlm applies the target's defaults.
++            for name, (rows, cols) in packed.values():
++                current = correction[name]
++                if (
++                    isinstance(current, nn.QuantizedLinear)
++                    and (current.bits, current.group_size, current.mode)
++                    == (4, _DFLY_CORRECTION_GROUP, "affine")
++                ):
++                    continue
++                correction[name] = nn.QuantizedLinear(
++                    cols, rows, bias=False, group_size=_DFLY_CORRECTION_GROUP,
++                    bits=4, mode="affine",
++                )
++        if converted:
++            return weights
++        out = {}
++        for key, value in weights.items():
++            name = key[len(prefix) :]
++            if name.split(".", 1)[0].isdigit():
++                name = "layers." + name
++            out[_MLX_DFLY_PREFIX + name] = value
++        for i in range(config.dfly_num_hidden_layers):
++            _split_kv_b(out, i, args, f"{_MLX_DFLY_PREFIX}layers.{i}.self_attn", dims)
++        return out
+diff --git a/omlx/patches/hy_v4/verify_dispatch.py b/omlx/patches/hy_v4/verify_dispatch.py
+index e0320d479c..67b013fe03 100644
+--- a/omlx/patches/hy_v4/verify_dispatch.py
++++ b/omlx/patches/hy_v4/verify_dispatch.py
+@@ -21,8 +21,11 @@ def armed() -> bool:
+ 
+ 
+ @cache
+-def _supported_gpu() -> bool:
+-    return mx.device_info().get("architecture") in ("applegpu_g17s", "applegpu_g17d")
++def _supported_gpu(*, draft_projection: bool = False) -> bool:
++    arch = mx.device_info().get("architecture")
++    return arch in ("applegpu_g17s", "applegpu_g17d") or (
++        draft_projection and arch == "applegpu_g15d"
++    )
+ 
+ 
+ def short_gpu_verify(rows: int) -> bool:
+diff --git a/tests/test_hy41_dfly_math.py b/tests/test_hy41_dfly_math.py
+new file mode 100644
+index 0000000000..6d2cab89fb
+--- /dev/null
++++ b/tests/test_hy41_dfly_math.py
+@@ -0,0 +1,354 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Model-free DFly2.1 configuration and draft math checks."""
++
++import unittest
++from math import exp, sqrt
++
++import mlx.core as mx
++import mlx.nn as nn
++import numpy as np
++import pytest
++from mlx.utils import tree_flatten
++
++from omlx.patches.hy_v4.config import ModelConfig
++from omlx.patches.hy_v4.dfly import DFlyConfig, DFlyModel
++
++
++def _config(**overrides):
++    return ModelConfig.from_dict(
++        {
++            "dfly_num_hidden_layers": 1,
++            "dfly_target_kv_layers": [1],
++            "dfly_mask_token_id": 4,
++            "text_config": {
++                "num_hidden_layers": 2,
++                "vocab_size": 5,
++                "hidden_size": 2,
++                "num_attention_heads": 1,
++                "q_lora_rank": 2,
++                "kv_lora_rank": 2,
++                "qk_nope_head_dim": 2,
++                "qk_rope_head_dim": 2,
++                "v_head_dim": 2,
++            },
++            **overrides,
++        }
++    )
++
++
++def _draft(config):
++    return DFlyModel(config.text_config, DFlyConfig.from_model(config, 6, False), 2)
++
++
++class TestDFly21Config(unittest.TestCase):
++    def test_parse_anchor_and_draft_head_precision(self):
++        config = _config(dfly_sample_from_anchor=True, dfly_enable_lm_head_fp32=False)
++        cfg = DFlyConfig.from_model(config, 6, False)
++        self.assertIs(cfg.sample_from_anchor, True)
++        self.assertIs(cfg.enable_lm_head_fp32, False)
++
++    def test_default_is_legacy(self):
++        cfg = DFlyConfig.from_model(_config(), 6, False)
++        self.assertIs(cfg.sample_from_anchor, False)
++        self.assertIsNone(cfg.enable_lm_head_fp32)
++        self.assertEqual(cfg.block_size, 6)
++        self.assertEqual(cfg.index_layers, (1,))
++        self.assertEqual(cfg.logit_correction_rank, 128)
++
++    def test_explicit_slot0_takes_precedence_over_fuse012_alias(self):
++        config = _config(dfly_mtp_fusion="slot0", dfly_use_mtp_fuse012=True)
++        cfg = DFlyConfig.from_model(config, 6, False)
++        self.assertIs(cfg.use_mtp_fuse012, False)
++
++    def test_hidden_and_logit_correction_are_mutually_exclusive(self):
++        config = _config(
++            dfly_enable_hidden_correction=True,
++            dfly_enable_logit_correction=True,
++            dfly_logit_correction_rank=1,
++        )
++        with self.assertRaisesRegex(ValueError, "cannot enable both"):
++            DFlyConfig.from_model(config, 6, False)
++
++
++@pytest.mark.parametrize("field", ["dfly_target_kv_layers", "dfly_target_index_layer"])
++@pytest.mark.parametrize("mapping", [[-1], [2], [True], [1.0], [], {1: 0}, 1])
++def test_target_mappings_require_one_valid_layer_per_draft_layer(field, mapping):
++    with pytest.raises(ValueError, match=field):
++        DFlyConfig.from_model(_config(**{field: mapping}), 6, False)
++
++
++@pytest.mark.parametrize("field", ["dfly_target_kv_layers", "dfly_target_index_layer"])
++def test_target_mappings_reject_sliding_cache_sources(field):
++    config = _config(
++        text_config={
++            "num_hidden_layers": 2,
++            "model_type": "hy_v4_flash",
++            "layer_types": ["sliding_attention", "deepseek_sparse_attention"],
++        },
++        **{field: [0]},
++    )
++    with pytest.raises(ValueError, match=field):
++        DFlyConfig.from_model(config, 6, False)
++
++
++def test_index_source_requires_an_indexer_or_inherited_selection():
++    config = _config(
++        dfly_target_kv_layers=[2],
++        dfly_target_index_layer=[1],
++        text_config={
++            "num_hidden_layers": 3,
++            "layer_types": [
++                "sliding_attention",
++                "indexed_attention",
++                "indexed_attention",
++            ],
++            "indexer_types": ["full", "shared", "full"],
++        },
++    )
++    with pytest.raises(ValueError, match="dfly_target_index_layer"):
++        DFlyConfig.from_model(config, 6, False)
++
++
++@pytest.mark.parametrize(
++    ("model_type", "first_indexer"), [("hy_v4", "full"), ("hy_v4_flash", "shared")]
++)
++def test_sparse_shared_index_source_remains_supported(model_type, first_indexer):
++    config = _config(
++        dfly_target_kv_layers=[0],
++        dfly_target_index_layer=[1],
++        text_config={
++            "num_hidden_layers": 2,
++            "model_type": model_type,
++            "indexer_types": [first_indexer, "shared"],
++        },
++    )
++    cfg = DFlyConfig.from_model(config, 6, False)
++    assert (cfg.kv_layers, cfg.index_layers) == ((0,), (1,))
++
++
++@pytest.mark.parametrize("token_id", [None, -1, 5, True, 4.5, "4"])
++def test_mask_token_must_be_an_integer_in_the_target_vocabulary(token_id):
++    with pytest.raises(ValueError, match="dfly_mask_token_id"):
++        DFlyConfig.from_model(_config(dfly_mask_token_id=token_id), 6, False)
++
++
++@pytest.mark.parametrize("block_size", [-1, 0, 1, True, 2.5, "6"])
++def test_block_size_must_include_an_anchor_and_at_least_one_draft(block_size):
++    with pytest.raises(ValueError, match="dfly_block_size"):
++        DFlyConfig.from_model(_config(dfly_block_size=block_size), 6, False)
++
++
++@pytest.mark.parametrize("depth", [0, -1, True, 2.5, "5", None])
++def test_block_size_fallback_requires_positive_integer_draft_depth(depth):
++    config = _config(speculative_config={"num_speculative_tokens": depth})
++    with pytest.raises(ValueError, match="num_speculative_tokens"):
++        DFlyConfig.from_model(config, 6, False)
++
++
++def test_block_size_fallback_rejects_non_object_speculative_config():
++    with pytest.raises(ValueError, match="speculative_config"):
++        DFlyConfig.from_model(_config(speculative_config=[]), 6, False)
++
++
++def test_block_size_uses_speculative_depth_only_when_unspecified():
++    speculative = {"num_speculative_tokens": 3}
++    implicit = DFlyConfig.from_model(_config(speculative_config=speculative), 6, False)
++    config = _config(
++        dfly_block_size=2, speculative_config=speculative, dfly_mask_token_id=0
++    )
++    explicit = DFlyConfig.from_model(config, 6, False)
++    assert implicit.block_size == 4
++    assert (explicit.block_size, explicit.mask_token_id) == (2, 0)
++
++
++@pytest.mark.parametrize("rank", [0, -1, True, 1.5, "4", None])
++def test_logit_correction_rank_requires_a_positive_integer(rank):
++    config = _config(dfly_enable_logit_correction=True, dfly_logit_correction_rank=rank)
++    with pytest.raises(ValueError, match="dfly_logit_correction_rank"):
++        DFlyConfig.from_model(config, 6, False)
++
++
++@pytest.mark.parametrize("layers", [True, 1.5, "1"])
++def test_draft_layer_count_is_not_coerced(layers):
++    with pytest.raises(ValueError, match="dfly_num_hidden_layers"):
++        DFlyConfig.from_model(_config(dfly_num_hidden_layers=layers), 6, False)
++
++
++@pytest.mark.parametrize(
++    "field",
++    [
++        "dfly_use_mtp_fuse012",
++        "dfly_enable_confidence_head",
++        "dfly_confidence_head_with_lc",
++    ],
++)
++@pytest.mark.parametrize("value", ["false", 0, None])
++def test_fusion_and_confidence_flags_require_booleans(field, value):
++    config = _config(dfly_mtp_fusion="slot0", **{field: value})
++    with pytest.raises(ValueError, match=field):
++        DFlyConfig.from_model(config, 6, False)
++
++
++class TestDFlyFusion(unittest.TestCase):
++    def _check_block(self, *, legacy=False, **config_fields):
++        config = _config(**config_fields)
++        draft = _draft(config)
++        draft.layers = []
++        draft.final_norm = nn.Identity()
++        draft.mtp_fusion.eh_proj.weight = mx.array(
++            [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]
++        )
++        draft.mtp_fusion.gate = mx.array([1.0, 2.0])
++        if not legacy:
++            draft.mtp_fusion.gate1 = mx.array([3.0, 4.0])
++            draft.mtp_fusion.gate2 = mx.array([5.0, 6.0])
++        embed = mx.array([[1, 1], [0, 0], [0, 0], [0, 0], [10, 20]], dtype=mx.float32)
++        e = 1 / sqrt(1 + config.text_config.rms_norm_eps)
++        h = 2 / sqrt(4 + config.text_config.rms_norm_eps)
++        expected = [[1 + e, 1 + 2 * h], [10, 20], [10, 20], [10, 20]]
++        if not legacy:
++            expected[1:3] = [[10 + 3 * e, 20 + 4 * h], [10 + 5 * e, 20 + 6 * h]]
++        for width in (1, 2, 3, 4):
++            with self.subTest(width=width):
++                actual = draft.block_hidden(
++                    lambda ids: embed[ids],
++                    mx.array([[[-2.0, 2.0]]]),
++                    mx.array([0]),
++                    0,
++                    [],
++                    width,
++                )
++                np.testing.assert_allclose(
++                    np.asarray(actual), [expected[:width]], atol=2e-5
++                )
++
++    def test_fuse012_reuses_anchor_projection_on_first_three_rows(self):
++        self._check_block(dfly_mtp_fusion="fuse012")
++
++    def test_fuse012_boolean_alias(self):
++        self._check_block(dfly_use_mtp_fuse012=True)
++
++    def test_fuse012_rounds_gate_product_and_residual_once(self):
++        draft = _draft(_config(dfly_mtp_fusion="fuse012"))
++        draft.layers = []
++        draft.final_norm = nn.Identity()
++        fusion = draft.mtp_fusion
++        fusion.enorm.weight = fusion.hnorm.weight = mx.ones((2,), dtype=mx.float16)
++        fusion.eh_proj.weight = mx.array(
++            [[0, 0, 0.9, 0], [0, 0, 0, 0.9]], dtype=mx.float16
++        )
++        fusion.gate = fusion.gate1 = fusion.gate2 = mx.full((2,), 0.1, dtype=mx.float16)
++        block = draft.block_hidden(
++            lambda ids: mx.full((*ids.shape, 2), 0.33, dtype=mx.float16),
++            mx.ones((1, 1, 2), dtype=mx.float16),
++            mx.array([0]),
++            0,
++            [],
++            3,
++        )
++        expected = np.full((1, 3, 2), 0.420166015625, dtype=np.float16)
++        np.testing.assert_array_equal(np.asarray(block), expected)
++
++    def test_legacy_only_fuses_the_anchor(self):
++        self._check_block(legacy=True)
++
++
++class TestDFlyLogitCorrection(unittest.TestCase):
++    def test_correct_logits_uses_per_row_previous_token_and_per_slot_scale(self):
++        config = _config(
++            dfly_block_size=3,
++            dfly_enable_logit_correction=True,
++            dfly_logit_correction_intermediate_size=2,
++            dfly_logit_correction_num_slots=2,
++            dfly_logit_correction_rank=1,
++        )
++        draft = _draft(config)
++        lc = draft.logit_correction
++        lc.gate_proj.weight = mx.array([[1, 0, 0, 0], [0, 0, 0, 1]], dtype=mx.float32)
++        lc.up_proj.weight = mx.array([[0, 0, 1, 0], [0, 1, 0, 0]], dtype=mx.float32)
++        lc.down_proj.weight = mx.array([[3.0, -2.0]])
++        lc.out_proj.weight = mx.array([[0.0], [1.0], [-2.0], [3.0], [-4.0]])
++        lc.slot_scale = mx.array([2.0, -1.0])
++
++        hidden = mx.array([[3.0, 4.0], [-2.0, 1.0]])
++        embeddings = mx.array(
++            [[0, 0], [1, 2], [2, -2], [0, 0], [0, 0]], dtype=mx.float32
++        )
++        logits = mx.array([[1, 2, 3, 4, 5], [5, 4, 3, 2, 1]], dtype=mx.float32)
++        eps = config.text_config.rms_norm_eps
++        residuals = []
++        for (h0, h1), (e0, e1) in [((3, 4), (1, 2)), ((-2, 1), (2, -2))]:
++            h_rms = sqrt((h0 * h0 + h1 * h1) / 2 + eps)
++            e_rms = sqrt((e0 * e0 + e1 * e1) / 2 + eps)
++            gate_h, gate_e = h0 / h_rms, e1 / e_rms
++            residuals.append(
++                3 * gate_h / (1 + exp(-gate_h)) * e0 / e_rms
++                - 2 * gate_e / (1 + exp(-gate_e)) * h1 / h_rms
++            )
++        projected = np.outer(residuals, [0, 1, -2, 3, -4])
++        for index, scale in enumerate([2.0, -1.0]):
++            with self.subTest(index=index):
++                actual = draft.correct_logits(
++                    lambda ids: embeddings[ids], hidden, mx.array([1, 2]), index, logits
++                )
++                self.assertEqual(actual.dtype, logits.dtype)
++                np.testing.assert_allclose(
++                    np.asarray(actual),
++                    np.asarray(logits) + scale * projected,
++                    atol=2e-5,
++                )
++
++    def test_legacy_does_not_modify_logits(self):
++        draft = _draft(_config())
++        self.assertIn("hidden_correction", draft)
++        logits = mx.array([[1, 2, 3, 4, 5]], dtype=mx.float32)
++        actual = draft.correct_logits(None, mx.zeros((1, 2)), mx.array([1]), 0, logits)
++        self.assertIs(actual, logits)
++
++
++class TestDFlyWeightLayout(unittest.TestCase):
++    def test_dfly21_loads_fusion_logit_and_confidence_weights_strictly(self):
++        config = _config(
++            dfly_block_size=4,
++            dfly_sample_from_anchor=True,
++            dfly_mtp_fusion="fuse012",
++            dfly_enable_hidden_correction=False,
++            dfly_enable_logit_correction=True,
++            dfly_logit_correction_intermediate_size=3,
++            dfly_logit_correction_rank=1,
++            dfly_logit_correction_num_slots=3,
++            dfly_enable_confidence_head=True,
++            dfly_confidence_head_with_lc=True,
++        )
++        draft = _draft(config)
++        expected = {
++            "confidence_head.proj.bias": (1,),
++            "confidence_head.proj.weight": (1, 3),
++            "logit_correction.down_proj.weight": (1, 3),
++            "logit_correction.embed_norm.weight": (2,),
++            "logit_correction.gate_proj.weight": (3, 4),
++            "logit_correction.hidden_norm.weight": (2,),
++            "logit_correction.out_proj.weight": (5, 1),
++            "logit_correction.slot_scale": (3,),
++            "logit_correction.up_proj.weight": (3, 4),
++            "mtp_fusion.eh_proj.weight": (2, 4),
++            "mtp_fusion.enorm.weight": (2,),
++            "mtp_fusion.gate": (2,),
++            "mtp_fusion.gate1": (2,),
++            "mtp_fusion.gate2": (2,),
++            "mtp_fusion.hnorm.weight": (2,),
++        }
++        weights = dict(tree_flatten(draft.parameters()))
++        self.assertEqual(
++            {
++                key: value.shape
++                for key, value in weights.items()
++                if not key.startswith(("layers.", "final_norm."))
++            },
++            expected,
++        )
++        weights.update({key: mx.full(shape, 0.75) for key, shape in expected.items()})
++        draft.load_weights(list(weights.items()), strict=True)
++        loaded = dict(tree_flatten(draft.parameters()))
++        for key in expected:
++            np.testing.assert_array_equal(np.asarray(loaded[key]), 0.75)
+diff --git a/tests/test_hy41_dfly_weights.py b/tests/test_hy41_dfly_weights.py
+new file mode 100644
+index 0000000000..3c69fc45e2
+--- /dev/null
++++ b/tests/test_hy41_dfly_weights.py
+@@ -0,0 +1,616 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Checkpoint-layout regressions for the Hy4.1 Flash DFly2.1 drafter."""
++
++import json
++from types import SimpleNamespace
++
++import pytest
++
++mx = pytest.importorskip("mlx.core")
++nn = pytest.importorskip("mlx.nn")
++
++from omlx.patches.hy_v4.dfly import DFlyModel  # noqa: E402
++from omlx.patches.hy_v4.model import (  # noqa: E402
++    Model,
++    ModelConfig,
++    TextConfig,
++    _dfly_config,
++)
++
++_RAW = "model.dfly_layers."
++_MLX = "language_model.dfly."
++
++
++class _SanitizeProxy:
++    """Exercise the same sanitizer used by oQ without allocating target weights."""
++
++    def __init__(self, **overrides):
++        self.language_model = SimpleNamespace()
++        self.config = ModelConfig(
++            **{
++                "text_config": TextConfig(
++                    model_type="hy_v4_flash",
++                    hidden_size=8,
++                    vocab_size=32,
++                    num_hidden_layers=2,
++                    layer_types=["sliding_attention", "deepseek_sparse_attention"],
++                    num_attention_heads=2,
++                    swa_num_attention_heads=4,
++                    qk_nope_head_dim=3,
++                    qk_rope_head_dim=2,
++                    v_head_dim=4,
++                    kv_lora_rank=5,
++                    q_lora_rank=6,
++                ),
++                "vision_config": None,
++                "dfly_num_hidden_layers": 2,
++                "dfly_block_size": 8,
++                "dfly_mask_token_id": 31,
++                "dfly_target_kv_layers": [1, 1],
++                "dfly_target_index_layer": [1, 1],
++                "dfly_enable_lm_head_fp32": False,
++                "dfly_mtp_fusion": "fuse012",
++                "dfly_use_mtp_fuse012": True,
++                "dfly_sample_from_anchor": True,
++                "dfly_enable_hidden_correction": False,
++                "dfly_enable_logit_correction": True,
++                "dfly_logit_correction_intermediate_size": 9,
++                "dfly_logit_correction_rank": 3,
++                "dfly_logit_correction_num_slots": 7,
++                "dfly_enable_confidence_head": True,
++                "dfly_confidence_head_with_lc": True,
++                **overrides,
++            }
++        )
++
++    def __getattr__(self, name):
++        return getattr(Model, name).__get__(self, type(self))
++
++
++def _native_weights(d=8, vocab=32, correction_width=9, rank=3):
++    # Released HY4.1 Flash header, scaled down to two layers with asymmetric
++    # dimensions to expose transposition errors. Correction width differs
++    # from hidden size to catch an accidental legacy 1x-width assumption.
++    layer = {
++        "input_layernorm.weight": (d,),
++        "mlp.down_proj.weight": (d, 3 * d),
++        "mlp.gate_proj.weight": (3 * d, d),
++        "mlp.up_proj.weight": (3 * d, d),
++        "post_attention_layernorm.weight": (d,),
++        "self_attn.kv_a_layernorm.weight": (5,),
++        "self_attn.kv_a_proj_with_mqa.weight": (7, d),
++        "self_attn.kv_b_proj.weight": (14, 5),
++        "self_attn.learnable_sink_param": (2,),
++        "self_attn.linear_gate.weight": (8, d),
++        "self_attn.o_proj.weight": (d, 8),
++        "self_attn.post_proj_norm.weight": (d,),
++        "self_attn.q_a_layernorm.weight": (6,),
++        "self_attn.q_a_proj.weight": (6, d),
++        "self_attn.q_b_proj.weight": (10, 6),
++    }
++    root = {
++        "final_norm.weight": (d,),
++        "mtp_fusion.eh_proj.weight": (d, 2 * d),
++        "mtp_fusion.enorm.weight": (d,),
++        "mtp_fusion.gate": (d,),
++        "mtp_fusion.gate1": (d,),
++        "mtp_fusion.gate2": (d,),
++        "mtp_fusion.hnorm.weight": (d,),
++        "logit_correction.down_proj.weight": (rank, correction_width),
++        "logit_correction.embed_norm.weight": (d,),
++        "logit_correction.gate_proj.weight": (correction_width, 2 * d),
++        "logit_correction.hidden_norm.weight": (d,),
++        "logit_correction.out_proj.weight": (vocab, rank),
++        "logit_correction.slot_scale": (7,),
++        "logit_correction.up_proj.weight": (correction_width, 2 * d),
++        "confidence_head.proj.weight": (1, d + rank),
++        "confidence_head.proj.bias": (1,),
++    }
++    root.update({f"{i}.{k}": v for i in range(2) for k, v in layer.items()})
++    weights = {_RAW + k: mx.zeros(v, dtype=mx.bfloat16) for k, v in root.items()}
++    for i in range(2):
++        weights[f"{_RAW}{i}.self_attn.kv_b_proj.weight"] = (
++            mx.arange(70).astype(mx.bfloat16).reshape(14, 5) + i
++        )
++    return weights
++
++
++@pytest.mark.parametrize(
++    "converted, has_draft", [(False, False), (True, True), (True, False)]
++)
++def test_sanitize_detaches_only_absent_drafter(converted, has_draft):
++    proxy = _SanitizeProxy()
++    proxy.config.text_config.n_routed_experts = 2
++    proxy.config.text_config.num_experts_per_tok = 1
++    lm = Model(proxy.config).language_model
++    proxy.language_model = lm
++    lm.configure_mtp(True)
++    attn = lm.layers[1].self_attn
++    captured = mx.zeros((1, 1, 1, 2), dtype=mx.int32)
++    attn._captured_topk = captured
++    cache = lm._dfly_cache = lm.make_cache()
++    key = "model.embed_tokens.weight"
++    weights = {("language_model." if converted else "") + key: mx.zeros((32, 8))}
++    if has_draft:
++        weights.update(_SanitizeProxy().sanitize(_native_weights()))
++    result = proxy.sanitize(weights)
++    if converted:
++        assert result is weights
++    assert ("dfly" in lm) is has_draft
++    assert lm._omlx_mtp_decode_enabled is has_draft
++    assert attn._capture_topk is has_draft
++    assert attn._captured_topk is (captured if has_draft else None)
++    assert lm._dfly_cache is (cache if has_draft else None)
++
++
++def test_native_draft_is_remapped_alongside_presanitized_target():
++    target = "language_model.model.embed_tokens.weight"
++    weights = {target: mx.zeros((32, 8)), **_native_weights()}
++    model = _SanitizeProxy()
++    result = model.sanitize(weights)
++    assert result[target] is weights[target]
++    assert result[_MLX + "mtp_fusion.gate1"] is weights[_RAW + "mtp_fusion.gate1"]
++    assert result[_MLX + "logit_correction.slot_scale"] is weights[
++        _RAW + "logit_correction.slot_scale"
++    ]
++    assert result[_MLX + "confidence_head.proj.weight"] is weights[
++        _RAW + "confidence_head.proj.weight"
++    ]
++    assert not any(k.startswith(_RAW) for k in result)
++    assert model.sanitize(result) is result
++
++
++@pytest.mark.parametrize(
++    "name, shape",
++    [
++        ("1.mlp.up_proj.weight", (24, 7)),
++        ("1.self_attn.kv_b_proj.weight", (10, 7)),  # same element count
++        ("mtp_fusion.gate2", (1, 8)),
++        ("logit_correction.down_proj.weight", (9, 3)),
++        ("logit_correction.out_proj.weight", (31, 3)),
++        ("logit_correction.slot_scale", (8,)),
++        ("confidence_head.proj.weight", (1, 8)),
++    ],
++)
++def test_native_draft_rejects_wrong_shapes(name, shape):
++    weights = _native_weights()
++    weights[_RAW + name] = mx.zeros(shape, dtype=mx.bfloat16)
++    with pytest.raises(ValueError, match=rf"{name}.*shape"):
++        _SanitizeProxy().sanitize(weights)
++
++
++@pytest.mark.parametrize(
++    "name",
++    ["mtp_fusion.gate1", "logit_correction.out_proj.weight", "confidence_head.proj.bias"],
++)
++def test_native_draft_rejects_missing_weight(name):
++    weights = _native_weights()
++    del weights[_RAW + name]
++    with pytest.raises(ValueError, match=rf"Missing.*{name}"):
++        _SanitizeProxy().sanitize(weights)
++
++
++def test_native_draft_rejects_unexpected_legacy_correction():
++    weights = _native_weights()
++    weights[_RAW + "hidden_correction.gate_proj.weight"] = mx.zeros((8, 16))
++    with pytest.raises(ValueError, match=r"Unexpected.*hidden_correction"):
++        _SanitizeProxy().sanitize(weights)
++
++
++def test_native_draft_without_slot_scaling_does_not_require_scale_weight():
++    weights = _native_weights()
++    del weights[_RAW + "logit_correction.slot_scale"]
++    result = _SanitizeProxy(dfly_logit_correction_num_slots=0).sanitize(weights)
++    assert _MLX + "logit_correction.slot_scale" not in result
++
++
++def test_native_draft_splits_each_layer_kv_b_in_head_order():
++    weights = _native_weights()
++    result = _SanitizeProxy().sanitize(weights)
++    expected = set()
++    for raw_name, value in weights.items():
++        name = raw_name.removeprefix(_RAW)
++        if name[0].isdigit():
++            name = "layers." + name
++        if name.endswith("kv_b_proj.weight"):
++            prefix = _MLX + name.removesuffix("kv_b_proj.weight")
++            query, output = prefix + "embed_q.weight", prefix + "unembed_out.weight"
++            laid_out = value.reshape(2, 7, 5)
++            assert mx.array_equal(result[query], laid_out[:, :3].swapaxes(-1, -2)).item()
++            assert mx.array_equal(result[output], laid_out[:, 3:]).item()
++            expected.update((query, output))
++        else:
++            key = _MLX + name
++            assert result[key] is value
++            expected.add(key)
++    assert set(result) == expected
++
++
++@pytest.mark.parametrize("fusion, fallback", [(None, False), ("slot0", True)])
++def test_legacy_dfly_keeps_slot0_and_hidden_correction(fusion, fallback):
++    model = _SanitizeProxy(
++        dfly_mtp_fusion=fusion,
++        dfly_use_mtp_fuse012=fallback,
++        dfly_sample_from_anchor=False,
++        dfly_enable_hidden_correction=True,
++        dfly_enable_logit_correction=False,
++    )
++    weights = {
++        k: v
++        for k, v in _native_weights().items()
++        if not k.startswith(_RAW + "logit_correction.")
++        and not k.endswith((".gate1", ".gate2"))
++    }
++    weights[_RAW + "hidden_correction.gate_proj.weight"] = mx.zeros((8, 16))
++    result = model.sanitize(weights)
++    assert result[_MLX + "mtp_fusion.gate"] is weights[_RAW + "mtp_fusion.gate"]
++    assert result[_MLX + "hidden_correction.gate_proj.weight"] is weights[
++        _RAW + "hidden_correction.gate_proj.weight"
++    ]
++    assert result[_MLX + "layers.0.self_attn.embed_q.weight"].shape == (2, 5, 3)
++    assert not any("confidence_head" in k for k in result)
++    assert not _dfly_config(model.config).enable_confidence_head
++
++
++def test_legacy_hidden_correction_uses_configured_width():
++    proxy = _SanitizeProxy(
++        dfly_mtp_fusion="slot0",
++        dfly_use_mtp_fuse012=False,
++        dfly_sample_from_anchor=False,
++        dfly_enable_hidden_correction=True,
++        dfly_hidden_correction_intermediate_size=11,
++        dfly_enable_logit_correction=False,
++    )
++    key = "hidden_correction.gate_proj.weight"
++    gate = mx.zeros((11, 16))
++    assert proxy.sanitize({_RAW + key: gate})[_MLX + key] is gate
++    with pytest.raises(ValueError, match="hidden_correction.*8 rows, expected 11"):
++        proxy.sanitize({_RAW + key: mx.zeros((8, 16))})
++
++
++def test_native_remapped_weights_strict_load_into_drafter():
++    proxy = _SanitizeProxy()
++    args = proxy.config.text_config
++    drafter = DFlyModel(args, _dfly_config(proxy.config), args.hidden_size)
++    sanitized = proxy.sanitize(_native_weights())
++    drafter.load_weights(
++        [(key.removeprefix(_MLX), value) for key, value in sanitized.items()],
++        strict=True,
++    )
++
++
++def test_native_bf16_draft_keeps_oq_streaming_sanitize_plan(tmp_path):
++    from omlx.oq import _DiscoveredPlan, _LazyTensorIndex, _discover_sanitize_plan
++
++    weights = _native_weights()
++    path = tmp_path / "draft.safetensors"
++    mx.save_safetensors(str(path), weights)
++    source = _LazyTensorIndex([str(path)])
++    proxy = _SanitizeProxy()
++    plan = _discover_sanitize_plan(proxy.sanitize, source)
++    replay = _DiscoveredPlan(plan, source)
++    expected = proxy.sanitize(weights)
++    assert set(plan) == set(expected)
++    for key, value in expected.items():
++        assert mx.array_equal(replay.pop(key), value).item()
++
++
++def test_mixed_raw_and_sanitized_draft_is_rejected():
++    weights = _native_weights()
++    weights[_MLX + "mtp_fusion.gate1"] = mx.zeros((8,))
++    with pytest.raises(ValueError, match=r"mixes raw and sanitized DFly"):
++        _SanitizeProxy().sanitize(weights)
++
++
++def test_private_draft_head_strict_load_preserves_target_head():
++    proxy = _SanitizeProxy(dfly_has_own_lm_head=True)
++    args = proxy.config.text_config
++    cfg = _dfly_config(proxy.config)
++    assert cfg.has_own_lm_head
++    drafter = DFlyModel(args, cfg, args.hidden_size)
++    target = "language_model.lm_head.weight"
++    head = mx.ones((32, 8), dtype=mx.bfloat16)
++    weights = {target: mx.zeros((32, 8)), _RAW + "lm_head.weight": head}
++    result = proxy.sanitize({**weights, **_native_weights()})
++    assert result[target] is weights[target]
++    assert result[_MLX + "lm_head.weight"] is head
++    assert proxy.sanitize(result) is result
++    drafter.load_weights(
++        [(k.removeprefix(_MLX), v) for k, v in result.items() if k.startswith(_MLX)],
++        strict=True,
++    )
++    assert mx.array_equal(drafter.lm_head.weight, head).item()
++
++
++@pytest.mark.parametrize("prefix", [_RAW, _MLX])
++@pytest.mark.parametrize(
++    "defect", ["missing", "transposed", "fp32", "packed", "fp8", "scale"]
++)
++def test_private_head_rejects_unsupported_checkpoint_storage(prefix, defect):
++    proxy = _SanitizeProxy(dfly_has_own_lm_head=True)
++    weights = _native_weights()
++    if prefix == _MLX:
++        weights = _SanitizeProxy().sanitize(weights)
++    key = prefix + "lm_head.weight"
++    if defect == "transposed":
++        weights[key] = mx.zeros((8, 32), dtype=mx.bfloat16)
++    elif defect == "fp32":
++        weights[key] = mx.zeros((32, 8), dtype=mx.float32)
++    elif defect in ("packed", "fp8"):
++        weights[key] = mx.zeros((32, 8), dtype=mx.uint8)
++        if defect == "fp8":
++            weights[key + "_scale_inv"] = mx.ones((1, 1))
++    elif defect == "scale":
++        weights[key] = mx.zeros((32, 8), dtype=mx.bfloat16)
++        weights[prefix + "lm_head.scales"] = mx.ones((32, 1))
++    with pytest.raises(ValueError, match="lm_head"):
++        proxy.sanitize(weights)
++
++
++@pytest.mark.parametrize("prefix", [_RAW, _MLX])
++def test_shared_head_rejects_undeclared_draft_head(prefix):
++    proxy = _SanitizeProxy(
++        dfly_use_mtp_fuse012=False,
++        dfly_mtp_fusion="slot0",
++        dfly_sample_from_anchor=False,
++        dfly_enable_logit_correction=False,
++    )
++    with pytest.raises(ValueError, match="lm_head"):
++        proxy.sanitize({prefix + "lm_head.weight": mx.ones((32, 8), dtype=mx.bfloat16)})
++
++
++@pytest.mark.parametrize("defect", ["orphan", "grid", "scale_dtype", "duplicate", "converted"])
++def test_draft_fp8_rejects_missing_or_invalid_scale_grid(defect):
++    proxy = _SanitizeProxy()
++    name = "0.mlp.gate_proj.weight"
++    weights = _native_weights()
++    key = _RAW + name
++    if defect == "converted":
++        weights = proxy.sanitize(weights)
++        key = _MLX + "layers." + name
++    weights[key] = mx.zeros((24, 8), dtype=mx.uint8)
++    if defect == "grid":
++        weights[key + "_scale"] = mx.ones((1, 1, 1), dtype=mx.bfloat16)
++    elif defect == "scale_dtype":
++        weights[key + "_scale"] = mx.ones((1, 1), dtype=mx.int32)
++    elif defect == "duplicate":
++        weights[key + "_scale"] = weights[key + "_scale_inv"] = mx.ones((1, 1))
++    with pytest.raises(ValueError, match=r"mlp.gate_proj.weight.*(FP8|dtype|scale)"):
++        proxy.sanitize(weights)
++
++
++_CORRECTIONS = ("gate_proj", "up_proj", "down_proj", "out_proj")
++_TARGET_Q8 = {"bits": 8, "group_size": 64, "mode": "affine"}
++_MIXED_QUANTIZATION = {
++    "quant_method": "compressed-tensors",
++    "format": "mixed-precision",
++    "config_groups": {
++        "fp8": {
++            "format": "float-quantized",
++            "weights": {"type": "float", "num_bits": 8, "strategy": "block",
++                        "block_structure": [128, 128]},
++        },
++        "int4": {
++            "format": "pack-quantized",
++            "weights": {"type": "int", "num_bits": 4, "strategy": "group",
++                        "group_size": 128, "symmetric": True},
++        },
++    },
++}
++
++
++def _mixed_draft(width=128):
++    proxy = _SanitizeProxy(
++        dfly_has_own_lm_head=True, dfly_logit_correction_rank=128,
++        dfly_logit_correction_intermediate_size=width,
++    )
++    args = proxy.config.text_config
++    args.hidden_size, args.vocab_size = 128, 129
++    raw = _native_weights(128, 129, width, 128)
++    head = _RAW + "lm_head.weight"
++    raw[head] = mx.full((129, 128), 0x38, dtype=mx.uint8)  # E4M3 1.0
++    raw[head + "_scale"] = mx.array([[0.5], [2.0]], dtype=mx.bfloat16)
++    raw[_RAW + "0.self_attn.kv_b_proj.weight"] = mx.full((14, 5), 0x40, dtype=mx.uint8)
++    raw[_RAW + "0.self_attn.kv_b_proj.weight_scale"] = mx.full((1, 1), 0.25, dtype=mx.bfloat16)
++    for name in _CORRECTIONS:
++        base = _RAW + f"logit_correction.{name}."
++        rows, cols = raw.pop(base + "weight").shape
++        groups = (cols + 127) // 128
++        codes = mx.array([0xFEDCBA98, 0x76543210], dtype=mx.uint32)
++        raw[base + "weight_packed"] = mx.tile(codes, (rows, groups * 8)).view(mx.int32)
++        raw[base + "weight_shape"] = mx.array([rows, cols], dtype=mx.int64)
++        raw[base + "weight_scale"] = mx.broadcast_to(
++            mx.arange(1, groups + 1).astype(mx.bfloat16) * 0.125, (rows, groups)
++        )
++    return proxy, raw
++
++
++@pytest.mark.parametrize("layout", ["raw", "transformed", "converted"])
++def test_mixed_draft_strict_install_keeps_target_q8(layout, tmp_path):
++    from mlx_vlm.utils import load_model_weights, transform_quantized_weights
++
++    proxy, raw = _mixed_draft()
++    if layout == "transformed":
++        raw, _ = transform_quantized_weights(raw, _MIXED_QUANTIZATION)
++    elif layout == "converted":
++        raw = proxy.sanitize(raw)
++
++    args = proxy.config.text_config
++    model = nn.Module()
++    lm = model.language_model = proxy.language_model = nn.Module()
++    lm.dfly = DFlyModel(args, _dfly_config(proxy.config), args.hidden_size)
++    lm.lm_head = nn.Linear(128, 129, bias=False)
++    target = "language_model.lm_head."
++    x = mx.arange(128).astype(mx.bfloat16)[None] / 128
++    verify = mx.quantize(mx.broadcast_to(x, (129, 128)), **_TARGET_Q8)
++    raw.update({target + n: v for n, v in zip(("weight", "scales", "biases"), verify)})
++    clean = proxy.sanitize(raw)
++    load_model_weights(model, {"quantization": _TARGET_Q8}, clean, tmp_path, strict=True)
++    assert (lm.lm_head.bits, lm.lm_head.group_size) == (8, 64)
++    assert mx.array_equal(lm.lm_head.scales, verify[1]).item()
++    assert isinstance(lm.dfly.lm_head, nn.Linear)
++    logits = lm.dfly.lm_head(mx.ones_like(x))
++    assert logits[0, [0, 127, 128]].tolist() == [64.0, 64.0, 256.0]
++    kv = lm.dfly.layers[0].self_attn.embed_q.weight
++    assert mx.array_equal(kv, mx.full((2, 5, 3), 0.5, dtype=mx.bfloat16)).item()
++    for name in _CORRECTIONS:
++        module = getattr(lm.dfly.logit_correction, name)
++        assert isinstance(module, nn.QuantizedLinear)
++        assert (module.bits, module.group_size, module.mode) == (4, 128, "affine")
++        dense = mx.dequantize(module.weight, module.scales, module.biases, bits=4, group_size=128)
++        row = [i * group / 8 for group in range(1, dense.shape[1] // 128 + 1)
++               for _ in range(8) for i in (*range(8), *range(-8, 0))]
++        assert dense[-1].tolist() == row
++        select = (mx.arange(dense.shape[1]) == 8).astype(mx.bfloat16)[None]
++        assert module(select)[0, -1].item() == -1.0
++    gate = lm.dfly.logit_correction.gate_proj.weight
++    assert proxy.sanitize(clean) is clean
++    assert lm.dfly.logit_correction.gate_proj.weight is gate
++
++
++@pytest.mark.parametrize("quantized", [False, True])
++def test_full_loader_preserves_target_quantization(tmp_path, quantized):
++    from mlx.utils import tree_flatten
++    from mlx_vlm.utils import load_model
++
++    from omlx.patches.hy_v4 import apply_patch
++
++    apply_patch()
++    proxy, raw = _mixed_draft()
++    config = proxy.config
++    config.model_type = "hy_v4_flash"
++    config.text_config.mlp_layer_types = ["dense", "dense"]
++    target = {
++        k: v for k, v in tree_flatten(Model(config).parameters()) if not k.startswith(_MLX)
++    }
++    head = "language_model.lm_head."
++    payload = {
++        **config.to_dict(), "text_config": config.text_config.to_dict(),
++        "quantization_config": _MIXED_QUANTIZATION,
++    }
++    if quantized:
++        pack = mx.quantize(target[head + "weight"], **_TARGET_Q8)
++        target.update({head + n: v for n, v in zip(("weight", "scales", "biases"), pack)})
++        payload["quantization"] = _TARGET_Q8
++    else:
++        payload.pop("quantization", None)
++    mx.save_safetensors(str(tmp_path / "model.safetensors"), {**target, **raw})
++    (tmp_path / "config.json").write_text(json.dumps(payload))
++
++    lm = load_model(tmp_path, strict=True).language_model
++    if quantized:
++        assert (lm.lm_head.bits, lm.lm_head.group_size) == (8, 64)
++    else:
++        assert isinstance(lm.lm_head, nn.Linear)
++    assert mx.array_equal(lm.lm_head.weight, target[head + "weight"]).item()
++    gate = lm.dfly.logit_correction.gate_proj
++    assert (gate.bits, gate.group_size) == (4, 128)
++
++
++def test_draft_affine_sidecars_do_not_trigger_target_mxfp8():
++    proxy, raw = _mixed_draft()
++    root = "model.layers.0.mlp."
++    raw[root + "experts.gate_up_proj"] = mx.ones((2, 256, 128), dtype=mx.bfloat16)
++    raw[root + "experts.down_proj"] = mx.ones((2, 128, 128), dtype=mx.bfloat16)
++    result = proxy.sanitize(raw)
++    key = "language_model." + root + "switch_mlp.gate_proj."
++    assert result[key + "weight"].dtype == mx.bfloat16
++    assert key + "scales" not in result
++
++
++@pytest.mark.parametrize("defect", ["shape", "shape_dtype", "word_dtype", "partial_group", "scale", "mixed"])
++def test_raw_packed_correction_rejects_malformed_storage(defect):
++    proxy, raw = _mixed_draft(129 if defect == "partial_group" else 128)
++    base = _RAW + "logit_correction.down_proj."
++    if defect == "shape":
++        raw[base + "weight_shape"] = mx.array([128, 256], dtype=mx.int64)
++    elif defect == "shape_dtype":
++        raw[base + "weight_shape"] = mx.array([128, 128], dtype=mx.float32)
++    elif defect == "word_dtype":
++        raw[base + "weight_packed"] = raw[base + "weight_packed"].view(mx.uint32)
++    elif defect == "scale":
++        raw[base + "weight_scale"] = mx.full((128, 1), float("nan"), dtype=mx.bfloat16)
++    elif defect == "mixed":
++        raw[base + "weight"] = mx.zeros((128, 128), dtype=mx.bfloat16)
++    with pytest.raises(ValueError, match=base):
++        proxy.sanitize(raw)
++
++
++@pytest.mark.parametrize("defect", ["missing_bias", "bad_bias", "wrong_group", "dense_bias"])
++def test_converted_packed_correction_requires_valid_triplet(defect):
++    proxy, raw = _mixed_draft()
++    weights = proxy.sanitize(raw)
++    base = _MLX + "logit_correction.down_proj."
++    if defect == "missing_bias":
++        del weights[base + "biases"]
++    elif defect == "bad_bias":
++        weights[base + "biases"] = mx.full((128, 1), float("inf"), dtype=mx.bfloat16)
++    elif defect == "wrong_group":
++        weights[base + "scales"] = mx.ones((128, 2), dtype=mx.bfloat16)
++    elif defect == "dense_bias":
++        weights[base + "weight"] = mx.ones((128, 128), dtype=mx.bfloat16)
++    with pytest.raises(ValueError, match=base):
++        proxy.sanitize(weights)
++
++
++@pytest.mark.parametrize("anchor", [False, True])
++@pytest.mark.parametrize("slots", [-1, 6, 7.5, True, "7"])
++def test_slot_scales_must_cover_every_draft_index(anchor, slots):
++    proxy = _SanitizeProxy(
++        dfly_sample_from_anchor=anchor, dfly_logit_correction_num_slots=slots
++    )
++    with pytest.raises(ValueError, match="slots"):
++        _dfly_config(proxy.config)
++
++
++@pytest.mark.parametrize("slots", [None, 0, 7, 8])
++def test_slot_scaling_can_be_absent_exact_or_overprovisioned(slots):
++    proxy = _SanitizeProxy(dfly_logit_correction_num_slots=slots)
++    assert _dfly_config(proxy.config).logit_correction_num_slots == (slots or 0)
++
++
++@pytest.mark.parametrize(
++    "flag",
++    [
++        "dfly_enable_hidden_correction",
++        "dfly_enable_logit_correction",
++        "dfly_sample_from_anchor",
++        "dfly_has_own_lm_head",
++        "dfly_enable_lm_head_fp32",
++    ],
++)
++def test_draft_flags_reject_truthy_strings(flag):
++    proxy = _SanitizeProxy(**{flag: "false"})
++    with pytest.raises(ValueError, match=flag):
++        _dfly_config(proxy.config)
++
++
++@pytest.mark.parametrize("anchor", [False, True])
++@pytest.mark.parametrize(
++    "hidden, logit, expected_hidden",
++    [
++        (None, False, True),
++        (None, True, False),
++        (False, False, False),
++        (True, False, True),
++    ],
++)
++def test_anchor_does_not_select_correction(anchor, hidden, logit, expected_hidden):
++    proxy = _SanitizeProxy(
++        dfly_sample_from_anchor=anchor,
++        dfly_enable_hidden_correction=hidden,
++        dfly_enable_logit_correction=logit,
++    )
++    cfg = _dfly_config(proxy.config)
++    assert cfg.sample_from_anchor is anchor
++    assert cfg.enable_hidden_correction is expected_hidden
++    assert cfg.enable_logit_correction is logit
++    assert not cfg.has_own_lm_head
++
++
++def test_private_head_does_not_allow_two_corrections():
++    proxy = _SanitizeProxy(
++        dfly_has_own_lm_head=True, dfly_enable_hidden_correction=True
++    )
++    with pytest.raises(ValueError, match="cannot enable both"):
++        _dfly_config(proxy.config)
+diff --git a/tests/test_hy41_slot_alignment.py b/tests/test_hy41_slot_alignment.py
+new file mode 100644
+index 0000000000..37bf0b6016
+--- /dev/null
++++ b/tests/test_hy41_slot_alignment.py
+@@ -0,0 +1,284 @@
++# SPDX-License-Identifier: Apache-2.0
++from types import SimpleNamespace
++
++import mlx.core as mx
++import mlx.nn as nn
++import pytest
++
++from omlx.patches.deepseek_v4 import verify_qmv
++from omlx.patches.hy_v4 import verify_dispatch
++from omlx.patches.hy_v4.dfly import DFlyLogitCorrection, DFlyModel
++from omlx.patches.hy_v4.language import LanguageModel, _dfly_block
++
++
++def test_dfly_slot_alignment():
++    block = mx.arange(16).reshape(2, 8, 1).astype(mx.float32)
++    previous = mx.array([2, 3])
++
++    def embed(ids):
++        return ids.reshape(-1, 1)
++
++    draft = SimpleNamespace(
++        cfg=SimpleNamespace(
++            sample_from_anchor=False,
++            enable_lm_head_fp32=False,
++            enable_hidden_correction=True,
++            enable_logit_correction=False,
++            has_own_lm_head=False,
++        ),
++        correct=lambda emb, hidden, prev: hidden + emb(prev),
++        correct_logits=lambda emb, hidden, prev, index, logits: (
++            logits + emb(prev) + index
++        ),
++    )
++    host = SimpleNamespace(
++        model=SimpleNamespace(embed_tokens=embed),
++        dfly=draft,
++        project=lambda hidden, **kwargs: hidden * 10,
++    )
++    step = LanguageModel.dspark_step_logits
++    for index in range(7):
++        actual = step(host, block, index, previous)
++        assert mx.array_equal(actual, 10 * (block[:, index + 1] + embed(previous)))
++    draft.cfg.enable_hidden_correction = False
++    draft.cfg.enable_logit_correction = True
++    draft.cfg.sample_from_anchor = True
++    for index in range(7):
++        actual = step(host, block, index, previous)
++        assert mx.array_equal(actual, block[:, index] * 10 + embed(previous) + index)
++
++    # The slot origin and the correction operation are independent.
++    draft.cfg.sample_from_anchor = False
++    assert mx.array_equal(
++        step(host, block, 0, previous), 10 * block[:, 1] + embed(previous)
++    )
++    draft.cfg.sample_from_anchor = True
++    draft.cfg.enable_logit_correction = False
++    draft.cfg.enable_hidden_correction = True
++    assert mx.array_equal(
++        step(host, block, 0, previous), 10 * (block[:, 0] + embed(previous))
++    )
++
++
++@pytest.mark.parametrize(
++    "private, depth, fp32", [(False, 7, False), (True, 4, False), (False, 4, None)]
++)
++def test_base_logits_keep_one_row_arithmetic(monkeypatch, private, depth, fp32):
++    monkeypatch.setattr(verify_dispatch, "_supported_gpu", lambda **kwargs: True)
++    cfg = SimpleNamespace(
++        block_size=8,
++        sample_from_anchor=True,
++        kv_layers=[0],
++        index_layers=[0],
++        has_own_lm_head=private,
++        enable_lm_head_fp32=fp32,
++        enable_hidden_correction=False,
++        enable_logit_correction=True,
++        logit_correction_intermediate_size=64,
++        logit_correction_rank=16,
++        logit_correction_num_slots=7,
++    )
++    head = nn.Linear(128, 4096, bias=False)
++    head.weight = head.weight.astype(mx.bfloat16)
++    rows = mx.random.normal((1, depth, 128)).astype(mx.bfloat16)
++    args = SimpleNamespace(hidden_size=128, vocab_size=4096, rms_norm_eps=1e-6)
++    correction = DFlyLogitCorrection(args, cfg)
++    correction.slot_scale = mx.arange(1, 8).astype(mx.bfloat16)
++    correction.set_dtype(mx.bfloat16)
++    draft = SimpleNamespace(
++        cfg=cfg,
++        block_hidden=lambda *args: rows[:, : args[-1]],
++        logit_correction=correction,
++    )
++    draft.correct_logits = DFlyModel.correct_logits.__get__(draft)
++    keys = mx.zeros((1, 1, 2060, 1))
++    cache = [SimpleNamespace(offset=2060, keys=keys, values=keys)]
++    topk = mx.broadcast_to(mx.arange(2048), (1, 1, 8, 2048))
++    host = SimpleNamespace(
++        dfly=draft,
++        training=False,
++        _dfly_cache=cache,
++        config=SimpleNamespace(tie_word_embeddings=False, enable_lm_head_fp32=True),
++        model=SimpleNamespace(embed_tokens=lambda ids: head.weight[ids]),
++        layers=[SimpleNamespace(self_attn=SimpleNamespace(_captured_topk=topk))],
++        _position_delta=SimpleNamespace(value=None),
++    )
++    host.project = LanguageModel.project.__get__(host)
++    (draft if private else host).lm_head = head
++    widths = []
++    gemv = verify_qmv.exact_verify_gemv
++
++    def record(module, inputs):
++        widths.append(inputs.shape[0])
++        return gemv(module, inputs)
++
++    monkeypatch.setattr(verify_qmv, "exact_verify_gemv", record)
++    anchor = mx.array([3])
++    hidden = mx.zeros((1, 8, 128), dtype=mx.bfloat16)
++    prepared = LanguageModel.dspark_prepare_block(
++        host, cache, hidden, mx.array([4]), anchor, 7, depth
++    )
++    cache[0].offset -= 3
++    regular, _ = LanguageModel.dspark_forward(
++        host, hidden[:, :5], anchor, draft_length=depth
++    )
++    if mx.default_device() != mx.gpu:
++        assert prepared is None
++        assert not widths and mx.array_equal(regular, rows)
++        return
++    assert prepared is not None
++    if fp32 is None:
++        for block in (regular, prepared()):
++            logits = LanguageModel.dspark_step_logits(host, block, 0, anchor)
++            assert logits.dtype == mx.float32
++            expected = LanguageModel.dspark_step_logits(host, rows, 0, anchor)
++            assert mx.array_equal(logits, expected)
++        assert not widths
++        return
++    for block in (regular, prepared()):
++        mx.async_eval(block)
++        assert isinstance(block, tuple)
++        previous = anchor
++        for i in range(depth):
++            expected = LanguageModel.dspark_step_logits(host, rows, i, previous)
++            actual = LanguageModel.dspark_step_logits(host, block, i, previous)
++            assert mx.array_equal(block[1][:, i], head(rows[:, i]))
++            assert mx.array_equal(actual, expected)
++            previous = mx.argmax(actual, axis=-1)
++    assert widths == [min(depth, 6)] * 2
++
++
++@pytest.mark.parametrize(
++    "architecture, batched, verify",
++    [
++        ("applegpu_g15d", True, False),
++        ("applegpu_g17d", True, True),
++        ("applegpu_g17s", True, True),
++        ("unknown", False, False),
++    ],
++)
++def test_draft_projection_is_independent_of_verify(
++    monkeypatch, architecture, batched, verify
++):
++    cfg = SimpleNamespace(
++        block_size=8,
++        sample_from_anchor=True,
++        enable_logit_correction=True,
++        enable_hidden_correction=False,
++        enable_lm_head_fp32=False,
++        has_own_lm_head=True,
++    )
++    rows = mx.ones((1, 3, 128), dtype=mx.bfloat16)
++    head = nn.Linear(128, 4096, bias=False)
++    head.set_dtype(mx.bfloat16)
++    host = SimpleNamespace(
++        model=SimpleNamespace(embed_tokens=None),
++        training=False,
++        dfly=SimpleNamespace(cfg=cfg, lm_head=head, block_hidden=lambda *args: rows),
++    )
++    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
++    verify_dispatch._supported_gpu.cache_clear()
++    try:
++        assert verify_dispatch._supported_gpu() is verify
++        result = _dfly_block(host, None, None, 0, [], 3)
++        if batched and mx.default_device() == mx.gpu:
++            assert isinstance(result, tuple)
++            assert mx.array_equal(result[1][:, 0], head(rows[:, 0]))
++        else:
++            assert result is rows
++    finally:
++        verify_dispatch._supported_gpu.cache_clear()
++
++
++def test_draft_can_use_bf16_with_fp32_target():
++    class Host:
++        config = SimpleNamespace(tie_word_embeddings=False, enable_lm_head_fp32=True)
++        lm_head = nn.Linear(8, 16, bias=False)
++        model = SimpleNamespace(embed_tokens=None)
++        dfly = SimpleNamespace(
++            cfg=SimpleNamespace(
++                sample_from_anchor=True,
++                enable_lm_head_fp32=False,
++                enable_hidden_correction=False,
++                enable_logit_correction=True,
++                has_own_lm_head=False,
++            ),
++            correct_logits=lambda *args: args[-1],
++        )
++        project = LanguageModel.project
++
++    host = Host()
++    host.lm_head.weight = host.lm_head.weight.astype(mx.bfloat16)
++    block = mx.ones((1, 2, 8), dtype=mx.bfloat16)
++    logits = LanguageModel.dspark_step_logits(host, block, 0, mx.array([1]))
++    assert logits.dtype == mx.bfloat16
++    assert host.project(block[:, 0]).dtype == mx.float32
++
++
++def test_private_head_does_not_use_target_projection():
++    cfg = SimpleNamespace(
++        sample_from_anchor=True,
++        has_own_lm_head=True,
++        enable_lm_head_fp32=False,
++        enable_hidden_correction=False,
++        enable_logit_correction=False,
++    )
++    draft = SimpleNamespace(cfg=cfg, lm_head=nn.Linear(2, 3, bias=False))
++    draft.lm_head.weight = mx.ones((3, 2))
++    host = SimpleNamespace(dfly=draft, model=SimpleNamespace(embed_tokens=None))
++    result = LanguageModel.dspark_step_logits(
++        host, mx.ones((1, 1, 2)), 0, mx.array([0])
++    )
++    assert mx.array_equal(result, mx.full((1, 3), 2.0))
++
++
++@pytest.mark.parametrize("layer", [0, 1])
++def test_seven_slot_preparation_matches_rolled_back_forward(monkeypatch, layer):
++    from omlx.patches.hy_v4 import language
++
++    monkeypatch.setattr(language.verify_dispatch, "_supported_gpu", lambda: True)
++    monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
++    cfg = SimpleNamespace(
++        block_size=8,
++        sample_from_anchor=True,
++        enable_logit_correction=False,
++        kv_layers=[layer],
++        index_layers=[layer],
++    )
++    keys = mx.arange(2060).reshape(1, 1, -1, 1)
++    # A sliding first layer's ring cursor is not the sparse history length.
++    cache = [SimpleNamespace(offset=2060, _idx=1024)] * layer
++    cache.append(SimpleNamespace(offset=2060, keys=keys, values=keys))
++    topk = mx.broadcast_to(mx.arange(12, 2060), (1, 1, 8, 2048))
++    hidden = mx.arange(8).reshape(1, 8, 1).astype(mx.bfloat16)
++    anchor = mx.array([3])
++
++    def capture(embed, h, token, start, histories, width):
++        return width, h, token, mx.array(start).reshape(-1), *histories[0]
++
++    host = SimpleNamespace(
++        dfly=SimpleNamespace(cfg=cfg, block_hidden=capture),
++        training=False,
++        config=SimpleNamespace(dspark_block_size=7),
++        _dfly_cache=cache,
++        layers=[None] * layer
++        + [SimpleNamespace(self_attn=SimpleNamespace(_captured_topk=topk))],
++        _position_delta=SimpleNamespace(value=None),
++        model=SimpleNamespace(embed_tokens=None),
++    )
++    prepare = LanguageModel.dspark_prepare_block
++    assert prepare(host, cache, hidden, mx.array([4]), anchor, 7, 8) is None
++    for depth in (1, 5, 7):
++        for row in (0, 4, 7):
++            cache[layer].offset = 2060
++            prepared = prepare(host, cache, hidden, mx.array([row]), anchor, 7, depth)
++            assert prepared is not None
++            cache[layer].offset -= 7 - row
++            regular, _ = LanguageModel.dspark_forward(
++                host, hidden[:, : row + 1], anchor, draft_length=depth
++            )
++            fast = prepared()
++            assert fast[0] == regular[0] == depth
++            assert fast[3].item() == regular[3].item() == 2060 - 7 + row
++            for actual, expected in zip(fast[1:], regular[1:]):
++                assert mx.array_equal(actual, expected)
+diff --git a/tests/test_hy_v4.py b/tests/test_hy_v4.py
+index 6bf4912580..e4913e2bcb 100644
+--- a/tests/test_hy_v4.py
++++ b/tests/test_hy_v4.py
+@@ -579,7 +579,7 @@ def primed():
+         assert mx.array_equal(got, want).item()
+ 
+ 
+-def _generate(model, prompts, count, use_mtp):
++def _generate(model, prompts, count, use_mtp, depth=3):
+     """Greedy tokens per prompt from mlx-lm's BatchGenerator with the MTP loop."""
+     from types import SimpleNamespace
+ 
+@@ -588,7 +588,7 @@ def _generate(model, prompts, count, use_mtp):
+     from omlx.models.vlm import VLMModelAdapter
+ 
+     lm = model.language_model
+-    lm.configure_mtp(use_mtp, 3)
++    lm.configure_mtp(use_mtp, depth)
+     lm._omlx_mtp_depth_fixed = True
+     adapter = VLMModelAdapter(
+         SimpleNamespace(
+@@ -639,6 +639,38 @@ def tracked(self, *args, **kwargs):
+     assert drafts, "the MTP loop must draft"
+ 
+ 
++def test_dfly21_anchor_generation(monkeypatch):
++    """Exercise all seven anchor slots through generation, including rollback."""
++    assert apply_mlx_lm_mtp_patch()
++    monkeypatch.setattr(language, "EXACT_VERIFY", True)
++    config = _with_dfly(_flash_config())
++    config.update(
++        dfly_block_size=8,
++        dfly_sample_from_anchor=True,
++        dfly_enable_hidden_correction=False,
++        dfly_enable_logit_correction=True,
++        dfly_logit_correction_num_slots=7,
++        dfly_logit_correction_rank=16,
++        dfly_use_mtp_fuse012=True,
++        dfly_enable_lm_head_fp32=False,
++    )
++    model = _model(config)
++    model.set_dtype(mx.bfloat16)
++    lm = model.language_model
++    step = type(lm).dspark_step_logits
++    seen = set()
++
++    def track(self, block, index, previous):
++        seen.add((block.shape[1], index))
++        return step(self, block, index, previous)
++
++    monkeypatch.setattr(type(lm), "dspark_step_logits", track)
++    prompt = [_ids(12, n=26)]
++    expected = _generate(model, prompt, 16, use_mtp=False)
++    assert _generate(model, prompt, 16, use_mtp=True, depth=7) == expected
++    assert (7, 6) in seen
++
++
+ @pytest.mark.parametrize("kind", ["hy4", "flash"])
+ def test_mtp_drafts_for_concurrent_requests(monkeypatch, kind):
+     """Two requests draft at once, each from its own caches.
