@@ -1,8 +1,17 @@
 # Homebrew oMLX with this fork's pull requests
 
-Updated 5 December 2026 (oMLX 0.8.5). Machine: M5 Max, 128 GB unified memory.
+Updated 25 December 2026 (oMLX 0.8.9). Machine: M5 Max, 128 GB unified memory.
 
-**Current (since 4 Dec 2026): oMLX 0.8.5, unpinned, patched with `c:46a31ded 5930` only.** These two make oQ/oQe quantization work for models whose tokenizer ships custom code, such as Qwen4-35B-A3B ([issue #5959](https://github.com/jundot/omlx/issues/5959)): commit [`46a31ded`](https://github.com/jundot/omlx/commit/46a31ded) on upstream main passes the model's *Trust Remote Code* setting to quant jobs, and [#5930](https://github.com/jundot/omlx/pull/5930) passes it to the oQe refinement tokenizer load (without it the run fails at the very end). Also turn on Trust Remote Code for the source model (Model Settings, then Save). Verified: oQ8e of Qwen4-35B-A3B BF16 in 22 min, 57.8 GB. The Ripple PRs below are no longer applied. Re-apply after every upgrade until `--check` reports both as already in.
+**Current (since 25 Dec 2026): oMLX 0.8.9, unpinned, patched with two local diffs** for Hy4.1 Flash and its built-in DFly2.1 drafter. Both PRs are open upstream; the diffs pin them to the tested commits.
+
+| Diff in `local-patches/` | Upstream PR | Commit | Purpose |
+|---|---|---|---|
+| `pr7000-hy41-dfly21-on-0.8.9.diff` | [#7000](https://github.com/jundot/omlx/pull/7000) | `e1c00847` | loads and runs the DFly2.1 drafter |
+| `pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff` | [#7038](https://github.com/jundot/omlx/pull/7038) | `d77ef717` | keeps that drafter in BF16 when quantizing; needed **before** an oQ build, or #7000 refuses the drafter |
+
+Tested on 0.8.9 plus both diffs: the Hy4 and oQ tests pass (851 passed), and the real drafter's tensor layout fits the loader. Not tested yet: a full quantization or generation with real weights.
+
+**No longer needed (all in 0.8.9):** `c:46a31ded` and [#5930](https://github.com/jundot/omlx/pull/5930) (Trust Remote Code for oQ/oQe, used on 0.8.5) and [#6567](https://github.com/jundot/omlx/pull/6567) (Mistral 5 Nano, used on 0.8.6rc2). Don't apply them again: `--check c:46a31ded` reports FAIL on 0.8.9 instead of "already in", because that code has changed since. Models whose tokenizer ships custom code still need *Trust Remote Code* turned on for the source model (Model Settings, then Save).
 
 ## Setup
 
@@ -10,6 +19,7 @@ Updated 5 December 2026 (oMLX 0.8.5). Machine: M5 Max, 128 GB unified memory.
 |---|---|---|
 | oMLX runtime | Homebrew `omlx` (tap `jundot/omlx`, built `--with-grammar`: xgrammar + torch for constrained JSON/schema output), `/opt/homebrew/opt/omlx/libexec` | `brew upgrade` (keeps the install options) |
 | Fork patches | applied on top of Homebrew's files by [`scripts/brew-apply-prs.sh`](scripts/brew-apply-prs.sh) | this repo |
+| Native kernels | copied from the official release wheel by `~/AI/tools/omlx-kernels/omlx-wheel-kernels.sh` | rerun after every upgrade |
 | Development | `~/opt/omlx` (fork `x746b/omlx`, remote `upstream` = `jundot/omlx`) | git |
 | Splash (GGUF engine) | Homebrew `splash` (tap `incoai/tap`) | `brew upgrade`, independent of oMLX |
 | Settings, logs, models | `~/.omlx`, `~/AI/models` | untouched by all of the above |
@@ -29,8 +39,10 @@ Since 28 Nov 2026 only the Ripple PRs (#5436/#5437) are re-applied after upgrade
 ## The patch script
 
 ```sh
-scripts/brew-apply-prs.sh --check c:46a31ded 5930   # test only, changes nothing
-scripts/brew-apply-prs.sh c:46a31ded 5930           # apply (server stopped)
+P=~/opt/omlx/local-patches
+PATCHES=(file:$P/pr7000-hy41-dfly21-on-0.8.9.diff file:$P/pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff)
+scripts/brew-apply-prs.sh --check "${PATCHES[@]}"  # test only, changes nothing
+scripts/brew-apply-prs.sh "${PATCHES[@]}"          # apply (server stopped)
 scripts/brew-apply-prs.sh --status                 # what is applied; warns if an upgrade wiped it
 scripts/brew-apply-prs.sh --revert                 # restore Homebrew's original files
 ```
@@ -38,7 +50,7 @@ scripts/brew-apply-prs.sh --revert                 # restore Homebrew's original
 What it does:
 
 1. Finds Homebrew's oMLX (`brew --prefix omlx`) and its version.
-2. Downloads each PR's metadata, commit list and diff from GitHub (`GITHUB_TOKEN` optional, for the API rate limit). An argument `c:<sha>` stands for a single upstream commit (a fix on main without a PR); arguments are applied in the order given.
+2. Downloads each PR's metadata, commit list and diff from GitHub (`GITHUB_TOKEN` optional, for the API rate limit). An argument `c:<sha>` stands for a single upstream commit (a fix on main without a PR); arguments are applied in the order given. `file:<path>` uses a local diff instead of downloading one.
 3. Skips a PR whose commits are all inside another listed PR (stacked branches).
 4. Applies the diffs, in order, to a scratch copy of the `omlx` package. Only `omlx/*` paths; tests and docs are left out. A diff that is already present is skipped. If any diff fails, it stops and changes nothing.
 5. Backs up every file it will touch to `libexec/.omlx-prs/backup`, copies the patched files in, clears `__pycache__`, and checks that `omlx.cli` still imports.
@@ -54,26 +66,34 @@ Verified on 26 Nov 2026 against v0.8.4: #5436/#5437 applied unchanged. #5455 con
 
 ```sh
 # 1. Stop the oMLX server.
+brew services stop omlx
 cd ~/opt/omlx
 brew update
 brew info omlx | head -2                           # new stable version?
-gh release list -R jundot/omlx -L 3                # release notes: did any of the PRs land?
+gh release list -R jundot/omlx -L 3                # release notes: did #7000 / #7038 land?
 
 # 2. Upgrade, keeping the old version's folder as a fallback.
 HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade omlx   # oMLX is unpinned since 0.8.5
 
-# 3. Re-apply.
-scripts/brew-apply-prs.sh --check c:46a31ded 5930
-scripts/brew-apply-prs.sh c:46a31ded 5930
+# 3. Put the native kernels back.
+~/AI/tools/omlx-kernels/omlx-wheel-kernels.sh --check
+~/AI/tools/omlx-kernels/omlx-wheel-kernels.sh
+
+# 4. Re-apply the patches the new release does not include yet.
+P=~/opt/omlx/local-patches
+PATCHES=(file:$P/pr7000-hy41-dfly21-on-0.8.9.diff file:$P/pr7038-oq-keep-dfly21-bf16-on-0.8.9.diff)
+scripts/brew-apply-prs.sh --check "${PATCHES[@]}"
+scripts/brew-apply-prs.sh "${PATCHES[@]}"
 scripts/brew-apply-prs.sh --status
 
-# 4. Start the server as usual and run the checks below.
+# 5. Start the server and run the checks below.
+brew services start omlx
 ```
 
-- A PR merged upstream and included in the release: the script reports "already in oMLX X" and skips it. Drop it from the command afterwards.
-- A PR that no longer applies: the script stops with the failing hunks and nothing changes. Rebase that branch onto the release in `~/opt/omlx`, push it (the PR diff updates), and rerun. Until then, either run the new version without that PR, or go back to the previous version (below).
+- A PR merged upstream and included in the release: the script reports "already in oMLX X" and skips it. Drop it from the command afterwards. If the code changed again after the merge, it can report FAIL instead, so check the PR on GitHub before rebasing.
+- A PR that no longer applies: the script stops with the failing hunks and nothing changes. For this fork's own PRs, rebase the branch onto the release in `~/opt/omlx`, push it (the PR diff updates), and rerun. For other PRs, try the PR number first, since its author may have updated it; otherwise rebase the diff and save it in `local-patches/`. Until then, either run the new version without that PR, or go back to the previous version (below).
 - `brew upgrade` (all formulas) and `brew reinstall omlx` also replace the patched files. oMLX is not pinned, so run `--status` after any of them.
-- 0.8.5's Homebrew install returned HTTP 500 on every route (fastapi 0.165.1 + opentelemetry-api 1.46.0, [#5962](https://github.com/jundot/omlx/issues/5962)). Fix: `uv pip install --python /opt/homebrew/opt/omlx/libexec/bin/python3 "opentelemetry-api==1.45.2"`, then remove the leftover `opentelemetry_api-1.46.0.dist-info` and `opentelemetry/logs` (Homebrew strips RECORD files, so the uninstall leaves them). An upgrade or reinstall may bring it back until a release pins the version ([#5963](https://github.com/jundot/omlx/pull/5963)).
+- History: 0.8.5's Homebrew install returned HTTP 500 on every route (fastapi 0.165.1 + opentelemetry-api 1.46.0, [#5962](https://github.com/jundot/omlx/issues/5962)). Fix: `uv pip install --python /opt/homebrew/opt/omlx/libexec/bin/python3 "opentelemetry-api==1.45.2"`, then remove the leftover `opentelemetry_api-1.46.0.dist-info` and `opentelemetry/logs` (Homebrew strips RECORD files, so the uninstall leaves them). An upgrade or reinstall may bring it back until a release pins the version ([#5963](https://github.com/jundot/omlx/pull/5963)).
 
 ### Going back to the previous version
 
@@ -87,6 +107,14 @@ ls /opt/homebrew/Cellar/omlx/
 Once the new version is verified: `brew cleanup omlx`.
 
 ## Checks after patching
+
+Current patches (Hy4.1 Flash), to run once the oQ4e of `Blackfrost-Research/Hy4.1-flash-DERISKED` is built:
+
+- The drafter tensors in the oQ4e are BF16.
+- It loads with SSD N-gram Offload and Lightning MTP on, and generates a short completion.
+- Compare speed with the drafter off, at depth 3 and at Fixed 4.
+
+Checks for the earlier Ripple/MiMo patches and other models:
 
 1. **Ripple + DFlash2.** Load `ricursiveAI_Ripple-65B-Preview-oQ8e`, generate a short completion. Enable DFlash, select `ricursiveAI_Ripple-65B-Preview-DFlash2`, send one request. Expect `DFlash drafter attached to engine` at load and an `accept=…` count after generation (`~/.omlx/logs/server.log`).
 2. **MiMo offload + MTP.** Load `TensorFold_MiMo-V2.6-Flash-RL-MLX-4bit-MTP` with SSD expert offload and Lightning MTP on; generate a short completion.
@@ -219,6 +247,6 @@ cd ~/opt/omlx && git worktree remove --force ../omlx-test && uv cache prune
 
 The test venv lives in the worktree and goes with it; `uv cache prune` drops the ~1.5 GB of wheels the install leaves in `~/.cache/uv`. (The old `~/opt/omlx/.venv`, which borrowed Homebrew oMLX's packages, was removed on 5 Dec 2026.)
 
-## Optional: custom kernels
+## Native custom kernels
 
-The Homebrew formula has `--with-custom-kernel` (needs cmake and the Metal compiler: `xcrun metal --version` must succeed; neither is installed on 21 Nov 2026). It would speed up Hy4 / Hy4-flash (sparse-attention indexer, M5 tensor-unit paths). Not needed for anything above.
+Homebrew builds oMLX without the native kernels unless it is installed with `--with-custom-kernel`, which needs full Xcode. Instead, `~/AI/tools/omlx-kernels/omlx-wheel-kernels.sh` copies the precompiled kernels from the matching official release wheel, after checking its SHA-256 and that it fits the installed version. On 25 Dec 2026 all five kernel packages it checks are available on 0.8.9 with both patches applied. The patches do not touch `custom_kernels/`.
